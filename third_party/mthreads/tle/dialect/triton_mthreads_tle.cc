@@ -33,6 +33,7 @@
 
 namespace py = pybind11;
 namespace musa = mlir::triton::musa;
+namespace ttmg = mlir::triton::musa;
 namespace ttg = mlir::triton::gpu;
 namespace tle = mlir::triton::tle;
 
@@ -713,11 +714,27 @@ void init_triton_musa_tle_ir(py::module m) {
                                           /*mutableMemory=*/true, allocShape);
            })
       .def(
+          "create_tma_prefetch",
+          [](TritonOpBuilder &self, mlir::Value src,
+             std::vector<mlir::Value> indices,
+             std::vector<int32_t> blockShape) -> void {
+            auto &builder = self.getBuilder();
+            mlir::Value pred =
+                self.create<mlir::arith::ConstantIntOp>(1, /*width=*/1);
+            self.create<ttmg::AsyncTMEPrefetchOp>(
+                src, indices, pred, builder.getDenseI32ArrayAttr(blockShape),
+                ttmg::TMEL2CachePolicy::NEW_ALLOC,
+                ttmg::TMEPersistence::NO_OVERRIDE,
+                ttmg::TMEPersistence::NO_OVERRIDE);
+          },
+          py::arg("src"), py::arg("indices"), py::arg("blockShape"))
+      .def(
           "create_tma_copy",
           [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
              std::vector<mlir::Value> indices, py::object completionBarrier,
              int32_t expectBytes,
-             std::optional<std::pair<int32_t, int32_t>> cachePolicy) -> void {
+             std::optional<std::pair<int32_t, int32_t>> cachePolicy,
+             int32_t groupId, bool rankRelax) -> void {
             mlir::Value barrier;
             if (!completionBarrier.is_none())
               barrier = py::cast<mlir::Value>(completionBarrier);
@@ -733,10 +750,18 @@ void init_triton_musa_tle_ir(py::module m) {
                   musa::kTMEOuterPersistenceAttr,
                   self.getBuilder().getI32IntegerAttr(cachePolicy->second));
             }
+            if (groupId >= 0)
+              op->setDiscardableAttr(
+                  "musa_tle.group_id",
+                  self.getBuilder().getI32IntegerAttr(groupId));
+            if (rankRelax)
+              op->setDiscardableAttr("musa_tle.tma_rank_relax",
+                                     self.getBuilder().getUnitAttr());
           },
           py::arg("src"), py::arg("dst"), py::arg("indices"),
           py::arg("completionBarrier") = py::none(),
-          py::arg("expectBytes") = -1, py::arg("cachePolicy") = py::none())
+          py::arg("expectBytes") = -1, py::arg("cachePolicy") = py::none(),
+          py::arg("groupId") = -1, py::arg("rankRelax") = false)
       .def("create_pipe_create",
            [](TritonOpBuilder &self, std::vector<mlir::Value> fields,
               int32_t capacity, const std::string &scope,
@@ -763,6 +788,12 @@ void init_triton_musa_tle_ir(py::module m) {
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs), readersAttr,
                  oneShotAttr);
+           })
+      .def("create_pipe_shared_empty_barriers",
+           [](TritonOpBuilder &self, mlir::Value barriers,
+              const std::string &pipeName) -> void {
+             self.create<mlir::triton::musa_tle::PipeSharedEmptyBarriersOp>(
+                 barriers, self.getBuilder().getStringAttr(pipeName));
            })
       .def("create_pipe_writer_acquire",
            [](TritonOpBuilder &self, std::vector<mlir::Value> fields,
@@ -885,16 +916,21 @@ void init_triton_musa_tle_ir(py::module m) {
                  builder.getArrayAttr(fieldNameAttrs), readerNameAttr,
                  readerFieldsAttr);
            })
-      .def("create_tle_wgmma",
-           [](TritonOpBuilder &self, mlir::Value a, mlir::Value b,
-              mlir::Value c, mlir::triton::InputPrecision inputPrecision,
-              int maxNumImpreciseAcc, bool isAsync) -> mlir::Value {
-             return self
-                 .create<mlir::triton::musa_tle::SqmmaOp>(
-                     c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
-                     isAsync)
-                 .getD();
-           })
+      .def(
+          "create_tle_wgmma",
+          [](TritonOpBuilder &self, mlir::Value a, mlir::Value b, mlir::Value c,
+             mlir::triton::InputPrecision inputPrecision,
+             int maxNumImpreciseAcc, bool isAsync,
+             bool inlineDesc) -> mlir::Value {
+            return self
+                .create<mlir::triton::musa_tle::SqmmaOp>(
+                    c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
+                    isAsync, inlineDesc)
+                .getD();
+          },
+          py::arg("a"), py::arg("b"), py::arg("c"), py::arg("inputPrecision"),
+          py::arg("maxNumImpreciseAcc"), py::arg("isAsync"),
+          py::arg("inlineDesc") = false)
       .def("create_tle_wgmma_wait",
            [](TritonOpBuilder &self, mlir::Value input,
               unsigned pendings) -> mlir::Value {
@@ -914,6 +950,13 @@ void init_triton_musa_tle_ir(py::module m) {
              return self.create<mlir::triton::musa_tle::LocalPointersOp>(
                  resultTy, memDesc, indices);
            })
+      .def(
+          "create_r2s_copy",
+          [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
+             bool permuteN) {
+            self.create<mlir::triton::musa_tle::R2SCopyOp>(src, dst, permuteN);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("permute_n") = false)
       .def("create_memdesc_index",
            [](TritonOpBuilder &self, mlir::Type resultType, mlir::Value src,
               mlir::Value index) -> mlir::Value {
@@ -951,17 +994,30 @@ void init_triton_musa_tle_ir(py::module m) {
 
              return self.create<ttg::MemDescIndexOp>(resultType, src, index);
            })
-      .def("create_memdesc_alias",
-           [](TritonOpBuilder &self, mlir::Type resultType, mlir::Value src,
-              int64_t offsetBytes) -> mlir::Value {
-             if (offsetBytes < 0)
-               throw py::value_error(
-                   "mthreads TLE memdesc alias requires a non-negative "
-                   "offset");
-             return self.create<tle::MemDescAliasOp>(
-                 resultType, src,
-                 self.getBuilder().getI64IntegerAttr(offsetBytes));
+      .def("mark_reuse_exclusive",
+           [](TritonOpBuilder &self, mlir::Value value) -> void {
+             if (Operation *def = value.getDefiningOp())
+               def->setAttr("musa_tle.reuse_exclusive",
+                            self.getBuilder().getUnitAttr());
            })
+      .def(
+          "create_memdesc_alias",
+          [](TritonOpBuilder &self, mlir::Type resultType, mlir::Value src,
+             int64_t offsetBytes, bool reuseExclusive) -> mlir::Value {
+            if (offsetBytes < 0)
+              throw py::value_error(
+                  "mthreads TLE memdesc alias requires a non-negative "
+                  "offset");
+            mlir::Value view = self.create<tle::MemDescAliasOp>(
+                resultType, src,
+                self.getBuilder().getI64IntegerAttr(offsetBytes));
+            if (reuseExclusive)
+              view.getDefiningOp()->setAttr("musa_tle.reuse_exclusive",
+                                            self.getBuilder().getUnitAttr());
+            return view;
+          },
+          py::arg("resultType"), py::arg("src"), py::arg("offsetBytes"),
+          py::arg("reuseExclusive") = false)
 #ifdef __FLAGTREE_COMMON_IR__
       .def("create_tile_buffer_from_memdesc",
            [](TritonOpBuilder &self, mlir::Type resultType,
@@ -1122,6 +1178,8 @@ void init_triton_musa_tle_dialect_passes_ttgpuir(py::module m) {
                      mlir::createTritonMUSAGPUTLELowerBarrierOperations);
   ADD_PASS_WRAPPER_0("add_tle_finalize_explicit_layouts",
                      mlir::createTritonMUSAGPUTLEFinalizeExplicitLayouts);
+  ADD_PASS_WRAPPER_0("add_tle_lower_r2s_copy",
+                     mlir::createTritonMUSAGPUTLELowerR2SCopy);
   ADD_PASS_WRAPPER_0("add_tle_insert_local_pointer_barriers",
                      mlir::createTritonMUSAGPUTLEInsertLocalPointerBarriers);
   ADD_PASS_WRAPPER_0("add_tle_optimize_local_pointer_loads",

@@ -1,11 +1,13 @@
 #ifdef __TLE__
 
+#include "TritonMUSACommon/MemDescUtils.h"
 #include "TritonMUSAGPUTransforms/Passes.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -67,6 +69,68 @@ static LogicalResult verifyExplicitMemoryEncoding(Operation *op,
   return success();
 }
 
+static LogicalResult verifySharedMemDescViewLayouts(ModuleOp module) {
+  LogicalResult result = success();
+  module.walk([&](triton::gpu::LocalAllocOp alloc) {
+    if (failed(result))
+      return;
+    auto rootTy =
+        dyn_cast<triton::gpu::MemDescType>(alloc.getResult().getType());
+    if (!rootTy || !rootTy.getEncoding())
+      return;
+
+    SmallVector<Value> worklist{alloc.getResult()};
+    if (auto func = alloc->getParentOfType<triton::FuncOp>()) {
+      func.walk([&](triton::gpu::WarpSpecializePartitionsOp partitions) {
+        for (auto [index, capture] :
+             llvm::enumerate(partitions.getExplicitCaptures())) {
+          if (capture != alloc.getResult())
+            continue;
+          for (Region &partition : partitions.getPartitionRegions())
+            worklist.push_back(partition.getArgument(index));
+        }
+      });
+    }
+
+    SmallVector<triton::gpu::MemDescType> views;
+    llvm::SmallPtrSet<void *, 16> visited;
+    while (!worklist.empty()) {
+      Value current = worklist.pop_back_val();
+      if (!visited.insert(current.getAsOpaquePointer()).second)
+        continue;
+      for (Operation *user : current.getUsers()) {
+        if (!triton::musa::isCanonicalLandingMemDescViewOp(user) ||
+            isa<triton::gpu::MemDescTransOp>(user))
+          continue;
+        auto viewTy =
+            dyn_cast<triton::gpu::MemDescType>(user->getResult(0).getType());
+        if (!viewTy || !viewTy.getEncoding())
+          continue;
+        views.push_back(viewTy);
+        worklist.push_back(user->getResult(0));
+      }
+    }
+
+    for (size_t i = 0; i < views.size(); ++i) {
+      for (size_t j = i + 1; j < views.size(); ++j) {
+        triton::gpu::MemDescType lhs = views[i];
+        triton::gpu::MemDescType rhs = views[j];
+        if (lhs.getRank() != rhs.getRank() ||
+            lhs.getShape() != rhs.getShape() ||
+            lhs.getElementType() != rhs.getElementType())
+          continue;
+        if (triton::musa::areMemDescTypesLayoutEquivalent(lhs, rhs))
+          continue;
+        result = alloc.emitOpError("shared allocation has views with "
+                                   "inconsistent physical layouts: ")
+                 << lhs << " vs " << rhs;
+        return;
+      }
+    }
+  });
+  return result;
+}
+
 class FinalizeExplicitLayoutsPass
     : public impl::TritonMUSAGPUTLEFinalizeExplicitLayoutsBase<
           FinalizeExplicitLayoutsPass> {
@@ -89,6 +153,11 @@ class FinalizeExplicitLayoutsPass
       return WalkResult::advance();
     });
     if (verification.wasInterrupted()) {
+      signalPassFailure();
+      return;
+    }
+
+    if (failed(verifySharedMemDescViewLayouts(module))) {
       signalPassFailure();
       return;
     }

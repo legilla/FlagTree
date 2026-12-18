@@ -17,6 +17,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
 #include <limits>
@@ -352,8 +353,12 @@ class LowerPipePass
           state->lifecycle.mode == musa_tle::PipeLifecycleMode::OneShot;
       if ((!plan.full.transactionBytes && !plan.closeTagPlan) ||
           (oneShot ? plan.empty.has_value() : !plan.empty.has_value()) ||
-          (!oneShot && plan.empty->storageOwner !=
-                           musa_tle::PipeBarrierStorageOwner::Pipe) ||
+          (!oneShot &&
+           plan.empty->storageOwner !=
+               musa_tle::PipeBarrierStorageOwner::Pipe &&
+           !(plan.empty->storageOwner ==
+                 musa_tle::PipeBarrierStorageOwner::External &&
+             plan.empty->externalStorage)) ||
           !plan.writerParticipant ||
           (plan.full.storageOwner ==
                musa_tle::PipeBarrierStorageOwner::External &&
@@ -431,12 +436,17 @@ class LowerPipePass
       }
       Value emptyBase;
       if (plan.empty) {
-        emptyBase = musa_tle::BarrierAllocOp::create(
-            builder, loc, builder.getI32IntegerAttr(plan.empty->capacity),
-            builder.getI32IntegerAttr(plan.empty->arrivalCount), ready,
-            IntegerAttr());
-        emptyBase.getDefiningOp()->setAttr(
-            musa_tle::kMUSATLEPipeBarrierRingAttr, builder.getUnitAttr());
+        if (plan.empty->storageOwner ==
+            musa_tle::PipeBarrierStorageOwner::External) {
+          emptyBase = plan.empty->externalStorage;
+        } else {
+          emptyBase = musa_tle::BarrierAllocOp::create(
+              builder, loc, builder.getI32IntegerAttr(plan.empty->capacity),
+              builder.getI32IntegerAttr(plan.empty->arrivalCount), ready,
+              IntegerAttr());
+          emptyBase.getDefiningOp()->setAttr(
+              musa_tle::kMUSATLEPipeBarrierRingAttr, builder.getUnitAttr());
+        }
       }
 
       Value closeTags;
@@ -735,6 +745,9 @@ class LowerPipePass
                 copy.getIndices(), barrier);
             replacement->setDiscardableAttrs(
                 copy->getDiscardableAttrDictionary());
+            // Copies bound into a cyclic pipe completion barrier belong to
+            // that pipe's completion group, not any standalone group=id attr.
+            replacement->removeDiscardableAttr(ttmg::kTLEDeclaredGroupAttr);
             replacement->setAttr("expect_bytes", copyBuilder.getI32IntegerAttr(
                                                      source.transactionBytes));
             // Each executed copy adds its transaction bytes.  The commit,
@@ -793,8 +806,11 @@ class LowerPipePass
             pipeArtifacts, analysis.lookupEndpoint(wait), wait);
         if (failed(waitGroups))
           return failure();
-        for (musa_tle::BarrierWaitOp loweredWait : loweredWaits)
+        for (musa_tle::BarrierWaitOp loweredWait : loweredWaits) {
+          loweredWait->setAttr("musa_tle.pipe_reader_wait",
+                               builder.getUnitAttr());
           setLocalStoreWaitGroups(loweredWait, builder, *waitGroups);
+        }
         if (const musa_tle::PipeReaderDrainGroup *drain =
                 analysis.lookupReaderDrainGroup(wait)) {
           for (const musa_tle::PipeReaderDrainSource &source :
@@ -923,10 +939,187 @@ class LowerPipePass
       release.erase();
     }
 
+    SmallVector<Operation *> bindings;
+    module.walk([&](musa_tle::PipeSharedEmptyBarriersOp bind) {
+      bindings.push_back(bind.getOperation());
+    });
+    for (Operation *bind : bindings)
+      bind->erase();
+
     bool hasPipeOps = false;
     module.walk([&](Operation *op) { hasPipeOps |= isPipeOp(op); });
     if (hasPipeOps)
       return module.emitError("MUSA TLE pipe lowering left lifecycle ops");
+
+    auto unwrapMemDescRoot = [](Value value) -> Value {
+      llvm::SmallPtrSet<void *, 16> visited;
+      while (value && visited.insert(value.getAsOpaquePointer()).second) {
+        if (auto idx = value.getDefiningOp<ttg::MemDescIndexOp>())
+          value = idx.getSrc();
+        else if (auto trans = value.getDefiningOp<ttg::MemDescTransOp>())
+          value = trans.getSrc();
+        else if (auto subslice = value.getDefiningOp<ttg::MemDescSubsliceOp>())
+          value = subslice.getSrc();
+        else if (auto reshape = value.getDefiningOp<ttg::MemDescReshapeOp>())
+          value = reshape.getSrc();
+        else if (auto alias = value.getDefiningOp<tle::MemDescAliasOp>())
+          value = alias.getSrc();
+        else
+          break;
+      }
+      return value;
+    };
+    auto isReadOnlyAllocUser = [](Operation *user, Value allocVal) -> bool {
+      if (auto load = dyn_cast<ttg::LocalLoadOp>(user))
+        return load.getSrc() == allocVal;
+      if (auto copy = dyn_cast<ttg::TMACopyOp>(user))
+        return copy.getSrc() == allocVal && copy.getDst() != allocVal;
+      if (auto sqmma = dyn_cast<musa_tle::SqmmaOp>(user))
+        return sqmma.getA() == allocVal || sqmma.getB() == allocVal;
+      for (Type resTy : user->getResultTypes())
+        if (isa<ttg::MemDescType>(resTy))
+          return false;
+      if (user->getNumRegions() > 0)
+        return false;
+      auto memEffects = dyn_cast<MemoryEffectOpInterface>(user);
+      if (!memEffects)
+        return false;
+      SmallVector<SideEffects::EffectInstance<MemoryEffects::Effect>> effects;
+      memEffects.getEffects(effects);
+      if (effects.empty())
+        return false;
+      bool sawRead = false;
+      for (const auto &effect : effects) {
+        if (effect.getValue() != allocVal) {
+          if (isa<MemoryEffects::Write, MemoryEffects::Free,
+                  MemoryEffects::Allocate>(effect.getEffect()))
+            return false;
+          continue;
+        }
+        if (!isa<MemoryEffects::Read>(effect.getEffect()))
+          return false;
+        sawRead = true;
+      }
+      return sawRead;
+    };
+    auto mayOverwriteOrEscapeSlot = [&](Operation *op, Value slotVal,
+                                        Value slotRoot) -> bool {
+      if (op->getNumRegions() > 0)
+        return true;
+      // Reject any op that could derive a mutable/escaping view or pointer from
+      // the slot between load and the last forwarded read.
+      if (isa<tle::MemDescAliasOp, ttg::MemDescSubsliceOp, ttg::MemDescIndexOp,
+              ttg::MemDescTransOp, ttg::MemDescReshapeOp, tle::LocalPointersOp,
+              musa_tle::LocalPointersOp>(op)) {
+        for (Value operand : op->getOperands())
+          if (operand == slotVal || unwrapMemDescRoot(operand) == slotRoot)
+            return true;
+      }
+      auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
+      if (!memEffects)
+        return true;
+      SmallVector<SideEffects::EffectInstance<MemoryEffects::Effect>> effects;
+      memEffects.getEffects(effects);
+      for (const auto &effect : effects) {
+        if (!isa<MemoryEffects::Write, MemoryEffects::Free>(effect.getEffect()))
+          continue;
+        Value written = effect.getValue();
+        if (!written)
+          return true;
+        if (isa<ttg::MemDescType>(written.getType())) {
+          Value writtenRoot = unwrapMemDescRoot(written);
+          if (writtenRoot == slotRoot)
+            return true;
+          if (!writtenRoot.getDefiningOp<ttg::LocalAllocOp>() ||
+              !slotRoot.getDefiningOp<ttg::LocalAllocOp>())
+            return true;
+          continue;
+        }
+        if (isa<triton::PointerType>(written.getType()) ||
+            written.getType().getDialect().getNamespace() == "llvm")
+          return true;
+      }
+      return false;
+    };
+
+    // Iteratively fold one verified same-block alloc->store->load copy at a
+    // time so chained forwardable allocs never hold stale Value pointers.
+    bool forwarded = true;
+    while (forwarded) {
+      forwarded = false;
+      ttg::LocalAllocOp targetAlloc;
+      ttg::LocalStoreOp targetStore;
+      ttg::LocalLoadOp targetLoad;
+      Value targetSlot;
+      module.walk([&](ttg::LocalAllocOp alloc) -> WalkResult {
+        if (alloc.getSrc() || alloc.getResult().use_empty())
+          return WalkResult::advance();
+        ttg::LocalStoreOp store;
+        SmallVector<Operation *> readUsers;
+        for (Operation *user : alloc.getResult().getUsers()) {
+          if (auto candidate = dyn_cast<ttg::LocalStoreOp>(user);
+              candidate && candidate.getDst() == alloc.getResult()) {
+            if (store || candidate.getSrc() == alloc.getResult())
+              return WalkResult::advance();
+            store = candidate;
+            continue;
+          }
+          if (!isReadOnlyAllocUser(user, alloc.getResult()))
+            return WalkResult::advance();
+          readUsers.push_back(user);
+        }
+        if (!store || readUsers.empty())
+          return WalkResult::advance();
+        auto load = store.getSrc().getDefiningOp<ttg::LocalLoadOp>();
+        if (!load || load.getSrc().getType() != alloc.getType())
+          return WalkResult::advance();
+        Value slot = load.getSrc();
+        Value slotRoot = unwrapMemDescRoot(slot);
+        if (!slotRoot || slotRoot == alloc.getResult())
+          return WalkResult::advance();
+
+        // Require load, store, and every user of alloc to reside in the same
+        // block (hence same partition and loop iteration) with load < store <
+        // every read user.
+        Block *block = load->getBlock();
+        if (store->getBlock() != block || !load->isBeforeInBlock(store))
+          return WalkResult::advance();
+        Operation *lastUse = store;
+        for (Operation *user : readUsers) {
+          if (user->getBlock() != block || !store->isBeforeInBlock(user))
+            return WalkResult::advance();
+          if (lastUse->isBeforeInBlock(user))
+            lastUse = user;
+        }
+        for (Operation *cur = load->getNextNode(); cur;
+             cur = cur->getNextNode()) {
+          if (cur == store.getOperation()) {
+            if (cur == lastUse)
+              break;
+            continue;
+          }
+          if (mayOverwriteOrEscapeSlot(cur, slot, slotRoot))
+            return WalkResult::advance();
+          if (cur == lastUse)
+            break;
+        }
+
+        targetAlloc = alloc;
+        targetStore = store;
+        targetLoad = load;
+        targetSlot = slot;
+        return WalkResult::interrupt();
+      });
+      if (!targetAlloc)
+        break;
+      targetStore.erase();
+      if (targetLoad->use_empty())
+        targetLoad.erase();
+      targetAlloc.getResult().replaceAllUsesWith(targetSlot);
+      if (targetAlloc->use_empty())
+        targetAlloc.erase();
+      forwarded = true;
+    }
     return success();
   }
 

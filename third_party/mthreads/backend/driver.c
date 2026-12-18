@@ -234,12 +234,12 @@ static bool validateTMEDescriptorBlockBytes(unsigned rank,
   return false;
 }
 
-static bool encodeTMEDescriptor(unsigned rank,
-                                unsigned long long global_address,
-                                const uint64_t *dims,
-                                const uint32_t *block_dims, int element_size,
-                                int element_type, uint64_t oob_constant_fill,
-                                MUtensorDescriptor *desc) {
+static bool
+encodeTMEDescriptor(unsigned rank, unsigned long long global_address,
+                    const uint64_t *dims, const uint32_t *block_dims,
+                    const uint64_t *global_strides_in, int element_size,
+                    int element_type, uint64_t oob_constant_fill,
+                    MUtensorDescriptor *desc) {
   MUtensorDescriptorDataType type;
   int expected_size = 0;
   if (!getTensorDescriptorDataType(element_type, &type, &expected_size))
@@ -253,9 +253,14 @@ static bool encodeTMEDescriptor(unsigned rank,
     return false;
 
   uint64_t global_strides[5] = {0};
-  global_strides[0] = dims[0] * (uint64_t)element_size;
-  for (unsigned i = 1; i < rank; ++i)
-    global_strides[i] = global_strides[i - 1] * dims[i];
+  if (global_strides_in) {
+    for (unsigned i = 0; i < rank; ++i)
+      global_strides[i] = global_strides_in[i];
+  } else {
+    global_strides[0] = dims[0] * (uint64_t)element_size;
+    for (unsigned i = 1; i < rank; ++i)
+      global_strides[i] = global_strides[i - 1] * dims[i];
+  }
 
   return gpuAssert(muTensorDescriptorEncode(
                        desc, type, /*tensorRank=*/rank, (void *)global_address,
@@ -316,8 +321,10 @@ static PyObject *fillTMEDescriptor(PyObject *self, PyObject *args) {
   int element_size = 0;
   int element_type = 0;
   unsigned long long oob_constant_fill = 0;
-  if (!PyArg_ParseTuple(args, "KOOiiK", &global_address, &shape, &block_shape,
-                        &element_size, &element_type, &oob_constant_fill))
+  PyObject *strides = NULL;
+  if (!PyArg_ParseTuple(args, "KOOiiK|O", &global_address, &shape,
+                        &block_shape, &element_size, &element_type,
+                        &oob_constant_fill, &strides))
     return NULL;
 
   PyObject *shape_fast = PySequence_Fast(shape, "shape must be a sequence");
@@ -381,9 +388,82 @@ static PyObject *fillTMEDescriptor(PyObject *self, PyObject *args) {
   if (!desc)
     return NULL;
 
+  uint64_t stride_bytes[5] = {0};
+  const uint64_t *stride_ptr = NULL;
+  if (strides != NULL && strides != Py_None) {
+    PyObject *strides_fast =
+        PySequence_Fast(strides, "strides must be a sequence");
+    if (!strides_fast) {
+      Py_DECREF(desc);
+      return NULL;
+    }
+    if (element_size <= 0) {
+      Py_DECREF(strides_fast);
+      Py_DECREF(desc);
+      PyErr_SetString(PyExc_ValueError, "element_size must be positive");
+      return NULL;
+    }
+    if (PySequence_Fast_GET_SIZE(strides_fast) != rank) {
+      Py_DECREF(strides_fast);
+      Py_DECREF(desc);
+      PyErr_SetString(PyExc_ValueError, "strides and shape rank mismatch");
+      return NULL;
+    }
+    PyObject *inner_st = PySequence_Fast_GET_ITEM(strides_fast, rank - 1);
+    if (!PyLong_Check(inner_st)) {
+      Py_DECREF(strides_fast);
+      Py_DECREF(desc);
+      PyErr_SetString(PyExc_TypeError, "strides must be integers");
+      return NULL;
+    }
+    long long inner_sv = PyLong_AsLongLong(inner_st);
+    if (inner_sv == -1 && PyErr_Occurred()) {
+      Py_DECREF(strides_fast);
+      Py_DECREF(desc);
+      return NULL;
+    }
+    if (inner_sv != 1) {
+      Py_DECREF(strides_fast);
+      Py_DECREF(desc);
+      PyErr_SetString(PyExc_ValueError,
+                      "innermost stride must be 1 for TME descriptor");
+      return NULL;
+    }
+    for (Py_ssize_t k = 0; k + 1 < rank; ++k) {
+      PyObject *st = PySequence_Fast_GET_ITEM(strides_fast, rank - 2 - k);
+      if (!PyLong_Check(st)) {
+        Py_DECREF(strides_fast);
+        Py_DECREF(desc);
+        PyErr_SetString(PyExc_TypeError, "strides must be integers");
+        return NULL;
+      }
+      long long sv = PyLong_AsLongLong(st);
+      if (sv == -1 && PyErr_Occurred()) {
+        Py_DECREF(strides_fast);
+        Py_DECREF(desc);
+        return NULL;
+      }
+      if (sv <= 0) {
+        Py_DECREF(strides_fast);
+        Py_DECREF(desc);
+        PyErr_SetString(PyExc_ValueError, "strides must be positive");
+        return NULL;
+      }
+      if ((uint64_t)sv > UINT64_MAX / (uint64_t)element_size) {
+        Py_DECREF(strides_fast);
+        Py_DECREF(desc);
+        PyErr_SetString(PyExc_OverflowError, "stride bytes overflow uint64");
+        return NULL;
+      }
+      stride_bytes[k] = (uint64_t)sv * (uint64_t)element_size;
+    }
+    Py_DECREF(strides_fast);
+    stride_ptr = stride_bytes;
+  }
+
   if (!encodeTMEDescriptor((unsigned)rank, global_address, dims, block_dims,
-                           element_size, element_type, oob_constant_fill,
-                           &desc->desc)) {
+                           stride_ptr, element_size, element_type,
+                           oob_constant_fill, &desc->desc)) {
     Py_DECREF(desc);
     return NULL;
   }

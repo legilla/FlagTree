@@ -4,11 +4,15 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include <deque>
+#include <functional>
 
 namespace mlir {
 namespace {
@@ -270,7 +274,94 @@ void MembarOrFenceAnalysis::visitTerminator(
   llvm_unreachable("Unknown terminator encountered in membar analysis");
 }
 
+// Detect when `op` sits inside a single-warp `cf.cond_br` guard on
+// `ttg.warp_id` so partition-wide barriers (which would deadlock when only the
+// issuing warp participates) are suppressed.
+static bool isInSingleWarpGuard(Operation *op) {
+  Block *block = op->getBlock();
+  Region *region = block->getParent();
+  if (!region)
+    return false;
+
+  auto warpIdValue = [](Value v) -> bool {
+    if (isa_and_nonnull<triton::gpu::WarpIdOp>(v.getDefiningOp()))
+      return true;
+    if (auto cast = dyn_cast_or_null<arith::IndexCastOp>(v.getDefiningOp()))
+      return isa_and_nonnull<triton::gpu::WarpIdOp>(
+          cast.getIn().getDefiningOp());
+    return false;
+  };
+  auto intConstant = [](Value v) -> std::optional<int64_t> {
+    if (auto c = v.getDefiningOp<arith::ConstantIntOp>())
+      return c.value();
+    if (auto c = v.getDefiningOp<arith::ConstantIndexOp>())
+      return c.value();
+    if (auto c = v.getDefiningOp<arith::ConstantOp>())
+      if (auto ia = dyn_cast<IntegerAttr>(c.getValue()))
+        return ia.getInt();
+    return std::nullopt;
+  };
+
+  struct WarpGuard {
+    Block *condBlock;
+    Block *taken;
+    Block *other;
+  };
+  SmallVector<WarpGuard> guards;
+  for (Block &candidateBlock : region->getBlocks()) {
+    for (Operation &candidate : candidateBlock) {
+      auto condBr = dyn_cast<cf::CondBranchOp>(&candidate);
+      if (!condBr)
+        continue;
+      auto cmp = condBr.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        continue;
+      bool isEq = cmp.getPredicate() == arith::CmpIPredicate::eq;
+      bool isNe = cmp.getPredicate() == arith::CmpIPredicate::ne;
+      if (!isEq && !isNe)
+        continue;
+      bool matches = (warpIdValue(cmp.getLhs()) && intConstant(cmp.getRhs())) ||
+                     (warpIdValue(cmp.getRhs()) && intConstant(cmp.getLhs()));
+      if (!matches)
+        continue;
+      Block *taken = isEq ? condBr.getTrueDest() : condBr.getFalseDest();
+      Block *other = isEq ? condBr.getFalseDest() : condBr.getTrueDest();
+      if (taken && other)
+        guards.push_back({&candidateBlock, taken, other});
+    }
+  }
+  if (guards.empty())
+    return false;
+
+  DominanceInfo dom(region->getParentOp());
+  for (auto [condBlock, taken, other] : guards) {
+    if (!dom.dominates(taken, block) || dom.dominates(taken, condBlock))
+      continue;
+    bool reaches = false;
+    SmallVector<Block *> worklist{other};
+    llvm::SmallDenseSet<Block *, 16> seen{other};
+    while (!worklist.empty()) {
+      Block *cur = worklist.pop_back_val();
+      if (cur == block) {
+        reaches = true;
+        break;
+      }
+      for (Block *succ : cur->getSuccessors()) {
+        if (succ == condBlock)
+          continue;
+        if (seen.insert(succ).second)
+          worklist.push_back(succ);
+      }
+    }
+    if (!reaches)
+      return true;
+  }
+  return false;
+}
+
 Operation *MembarAnalysis::insertBarrier(Operation *op, OpBuilder *builder) {
+  if (isInSingleWarpGuard(op))
+    return nullptr;
   OpBuilder::InsertionGuard g(*builder);
   return triton::gpu::BarrierOp::create(*builder, op->getLoc(),
                                         triton::gpu::AddrSpace::Local)
@@ -488,6 +579,86 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
     // unrelated shared-memory dependencies remain tracked.
     return;
   }
+  if (op->getName().getStringRef() == "ttmg.wait_barrier" &&
+      op->hasAttr("musa_tle.pipe_reader_wait") && !isInSingleWarpGuard(op)) {
+    // A partition-wide pipe reader wait hardware-synchronizes prior async TME
+    // copies bound to the same barrier before consumer reads. Leave unrelated
+    // async TME copies tracked so their hazards remain conservative.
+    auto getConstInt = [](Value v) -> std::optional<int64_t> {
+      if (auto c = v.getDefiningOp<arith::ConstantIntOp>())
+        return c.value();
+      if (auto c = v.getDefiningOp<arith::ConstantOp>())
+        if (auto ia = dyn_cast<IntegerAttr>(c.getValue()))
+          return ia.getInt();
+      return std::nullopt;
+    };
+    std::function<bool(Value, Value, unsigned)> sameBarrierExpr =
+        [&](Value lhs, Value rhs, unsigned depth) -> bool {
+      if (!lhs || !rhs)
+        return false;
+      if (lhs == rhs)
+        return true;
+      auto lhsConst = getConstInt(lhs);
+      auto rhsConst = getConstInt(rhs);
+      if (lhsConst && rhsConst)
+        return *lhsConst == *rhsConst;
+      if (depth == 0)
+        return false;
+      Operation *lhsDef = lhs.getDefiningOp();
+      Operation *rhsDef = rhs.getDefiningOp();
+      if (!lhsDef || !rhsDef || lhsDef->getName() != rhsDef->getName() ||
+          lhsDef->getNumOperands() != rhsDef->getNumOperands())
+        return false;
+      if (isa<arith::AddIOp>(lhsDef)) {
+        return (sameBarrierExpr(lhsDef->getOperand(0), rhsDef->getOperand(0),
+                                depth - 1) &&
+                sameBarrierExpr(lhsDef->getOperand(1), rhsDef->getOperand(1),
+                                depth - 1)) ||
+               (sameBarrierExpr(lhsDef->getOperand(0), rhsDef->getOperand(1),
+                                depth - 1) &&
+                sameBarrierExpr(lhsDef->getOperand(1), rhsDef->getOperand(0),
+                                depth - 1));
+      }
+      if (isa<arith::RemUIOp, arith::RemSIOp, arith::AndIOp,
+              arith::IndexCastOp>(lhsDef)) {
+        for (unsigned i = 0; i < lhsDef->getNumOperands(); ++i)
+          if (!sameBarrierExpr(lhsDef->getOperand(i), rhsDef->getOperand(i),
+                               depth - 1))
+            return false;
+        return true;
+      }
+      return false;
+    };
+    Value waitBar = op->getNumOperands() >= 2 ? op->getOperand(0) : Value();
+    if (waitBar) {
+      for (auto it = blockInfo->syncWriteSlices.begin();
+           it != blockInfo->syncWriteSlices.end();) {
+        for (auto opIt = it->second.begin(); opIt != it->second.end();) {
+          Operation *writeOp = *opIt;
+          if (writeOp->getName().getStringRef() ==
+                  "ttmg.async_tme_copy_global_to_local" &&
+              writeOp->getNumOperands() >= 3) {
+            unsigned n = writeOp->getNumOperands();
+            Value copyBar = writeOp->getOperand(n - 3);
+            if (copyBar.getType().isInteger(32) &&
+                isa<triton::gpu::MemDescType>(
+                    writeOp->getOperand(n - 2).getType()) &&
+                writeOp->getOperand(n - 1).getType().isInteger(1) &&
+                sameBarrierExpr(waitBar, copyBar, /*depth=*/3)) {
+              opIt = it->second.erase(opIt);
+              continue;
+            }
+          }
+          ++opIt;
+        }
+        if (it->second.empty())
+          it = blockInfo->syncWriteSlices.erase(it);
+        else
+          ++it;
+      }
+    }
+    return;
+  }
 #endif
   if (op->hasTrait<mlir::OpTrait::MemWaitOpTrait>() &&
       !containsLocalBarrier(op->getNextNode())) {
@@ -605,7 +776,7 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
     bool pipeTMEReuseSync = hasOnlyPipeTMEReuseHazard(
         op, *blockInfo, curBlockInfo, filter, allocation);
     Operation *barrier = insertBarrier(op, builder);
-    if (pipeTMEReuseSync) {
+    if (barrier && pipeTMEReuseSync) {
       barrier->setAttr(kPipeTMEReuseCandidateAttr, builder->getUnitAttr());
     }
 #else

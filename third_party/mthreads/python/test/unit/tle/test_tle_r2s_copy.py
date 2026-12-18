@@ -1,0 +1,147 @@
+"""``tle.gpu.r2s_copy``: register -> shared copy op.
+
+The op currently lowers exactly like ``tl.store(tle.gpu.local_ptr(buf), v)``.
+These tests pin two things:
+
+* it accepts a full-buffer copy and a slot-view copy of a rank-3 buffer,
+* it expands on TTIR and folds into ``ttg.local_store`` downstream,
+* a shape mismatch is rejected with a clear message instead of a device fault.
+"""
+
+import re
+import pytest
+import torch
+
+import triton
+import triton.language as tl
+import triton.experimental.tle.language as tle
+from triton.compiler.errors import CompilationError
+
+from test_tle_utils import compile_musa, require_mthreads_libtriton
+
+require_mthreads_libtriton()
+
+
+@triton.jit
+def _r2s_copy_full_kernel(out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    buf = tle.gpu.alloc((BLOCK_M, BLOCK_N), dtype=tl.float32, nv_mma_shared_layout=False)
+    values = (tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]).to(tl.float32)
+    tle.gpu.r2s_copy(values, buf)
+    loaded = tl.load(tle.gpu.local_ptr(buf))
+    tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], loaded)
+
+
+@triton.jit
+def _r2s_copy_slot_kernel(out_ptr, STAGE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    buf = tle.gpu.alloc((2, BLOCK_M, BLOCK_N), dtype=tl.float32, nv_mma_shared_layout=False)
+    v0 = tl.full((BLOCK_M, BLOCK_N), 3.5, tl.float32)
+    tle.gpu.r2s_copy(v0, buf.slot(0))
+    loaded = tl.load(tle.gpu.local_ptr(buf.slot(0)))
+    tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], loaded)
+
+
+@triton.jit
+def _r2s_copy_shape_mismatch_kernel(out_ptr):
+    buf = tle.gpu.alloc((16, 32), dtype=tl.float32, nv_mma_shared_layout=False)
+    v = tl.full((16, 16), 1.0, tl.float32)
+    tle.gpu.r2s_copy(v, buf)
+    tl.store(out_ptr, 0.0)
+
+
+@triton.jit
+def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
+    a = tle.gpu.alloc((64, 16), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    b = tle.gpu.alloc((16, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    v = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    out_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    acc = tle.gpu.wgmma(a, b, tl.zeros((64, 64), dtype=tl.float32))
+    acc = tle.gpu.wgmma_wait(0, acc)
+    tle.gpu.r2s_copy(acc.to(tl.bfloat16), out_buf, permute_n=True)
+    # Consume out_buf via SQMMA so LowerSqmma assigns it a PH1 swizzled shared
+    # layout (matching the r2s_copy(..., permute_n=True) contract in flash_mla).
+    out = tle.gpu.wgmma(out_buf, v, tl.zeros((64, 64), dtype=tl.float32))
+    out = tle.gpu.wgmma_wait(0, out)
+    offsets = tl.arange(0, 64)[:, None] * 64 + tl.arange(0, 64)[None, :]
+    tl.store(out_ptr + offsets, out.to(tl.bfloat16))
+
+
+@triton.jit
+def _r2s_copy_permute_n_blocked_kernel(out_ptr):
+    buf = tle.gpu.alloc((32, 64), dtype=tl.float32, nv_mma_shared_layout=False)
+    v = tl.full((32, 64), 1.0, tl.float32)
+    tle.gpu.r2s_copy(v, buf, permute_n=True)
+    loaded = tl.load(tle.gpu.local_ptr(buf))
+    offsets = tl.arange(0, 32)[:, None] * 64 + tl.arange(0, 64)[None, :]
+    tl.store(out_ptr + offsets, loaded)
+
+
+def _offsets(block_m, block_n, device):
+    return (torch.arange(block_m, dtype=torch.float32, device=device)[:, None] * block_n +
+            torch.arange(block_n, dtype=torch.float32, device=device)[None, :]).reshape(-1)
+
+
+def test_r2s_copy_full_buffer_roundtrip():
+    block_m, block_n = 32, 64
+    device = torch.device("musa")
+    out = torch.full((block_m * block_n, ), -1.0, dtype=torch.float32, device=device)
+    _r2s_copy_full_kernel[(1, )](out, block_m, block_n)
+    torch.musa.synchronize()
+    torch.testing.assert_close(out, _offsets(block_m, block_n, device))
+
+
+def test_r2s_copy_slot_view_roundtrip():
+    block_m, block_n = 32, 64
+    device = torch.device("musa")
+    out = torch.full((block_m * block_n, ), -1.0, dtype=torch.float32, device=device)
+    _r2s_copy_slot_kernel[(1, )](out, 0, block_m, block_n)
+    torch.musa.synchronize()
+    torch.testing.assert_close(out, torch.full((block_m * block_n, ), 3.5, dtype=torch.float32, device=device))
+
+
+def test_r2s_copy_expands_before_tritongpu():
+    compiled = compile_musa(_r2s_copy_full_kernel, signature={"out_ptr": "*fp32"},
+                            constexprs={"BLOCK_M": 32, "BLOCK_N": 64})
+    ttir = compiled.asm["ttir"]
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+
+    # The recorded ttir artifact is the frontend output, i.e. before the
+    # expansion pass, so musa_tle.r2s_copy legitimately still appears there.
+    # What matters is that it is gone before TritonGPU and that the expansion
+    # folds into a single full-view local store.
+    #
+    # The op and the tag the expansion leaves behind share the literal
+    # "musa_tle.r2s_copy", so match the *op* (an operand follows) rather than
+    # the bare string: the tag must survive on the local_store, otherwise the
+    # LLVM lowering never sees it and silently downgrades every r2s_copy to
+    # the scalar path.
+    assert "ttg.local_store" in ttgir, ttgir
+    assert not re.search(r"musa_tle\.r2s_copy\s*[\(%]", ttgir), ttgir
+    assert not re.search(r"musa_tle\.r2s_copy\s*[\(%]", llir), llir
+    assert "musa_tle.local_pointers" not in llir, llir
+
+
+def test_r2s_copy_shape_mismatch_is_rejected():
+    with pytest.raises((CompilationError, ValueError)) as excinfo:
+        compile_musa(_r2s_copy_shape_mismatch_kernel, signature={"out_ptr": "*fp32"})
+    message = str(excinfo.value)
+    assert "must equal the destination tile shape" in message or "shapes must match" in message, message
+
+
+def test_r2s_copy_permute_n_lowers_without_lane_swap():
+    compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"})
+    ttir = compiled.asm["ttir"]
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert "permute_n = true" in ttir, ttir
+    assert "musa_tle.r2s_permute_n" in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in llir, llir
+
+
+def test_r2s_copy_permute_n_rejects_non_sqmma_layout(capfd):
+    with pytest.raises(
+        (CompilationError, RuntimeError),
+            match="PassManager::run failed|requires SQMMA reg-lane swap layout",
+    ) as excinfo:
+        compile_musa(_r2s_copy_permute_n_blocked_kernel, signature={"out_ptr": "*fp32"})
+    assert "requires SQMMA reg-lane swap layout" in (str(excinfo.value) + capfd.readouterr().err)

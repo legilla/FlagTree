@@ -22,6 +22,8 @@ namespace {
 
 namespace ttg = mlir::triton::gpu;
 
+static constexpr const char *kR2SCopyTag = "musa_tle.r2s_copy";
+
 static Value stripConvertLayouts(Value value) {
   Value current = value;
   while (auto cvt = current.getDefiningOp<ttg::ConvertLayoutOp>())
@@ -183,8 +185,13 @@ class OptimizeLocalPointerStoresPass
                            .getResult();
       }
 
-      ttg::LocalStoreOp::create(builder, item.store.getLoc(), valueToStore,
-                                item.memDesc);
+      auto newStore = ttg::LocalStoreOp::create(builder, item.store.getLoc(),
+                                                valueToStore, item.memDesc);
+      if (auto tag = item.store->getAttrOfType<UnitAttr>(kR2SCopyTag))
+        newStore->setAttr(kR2SCopyTag, tag);
+      if (auto permute =
+              item.store->getAttrOfType<UnitAttr>("musa_tle.r2s_permute_n"))
+        newStore->setAttr("musa_tle.r2s_permute_n", permute);
       item.store.erase();
     }
   }

@@ -23,6 +23,23 @@ def MUSATLE_LocalPointersOp : MUSATLE_Op<"local_pointers", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MUSATLE_R2SCopyOp : MUSATLE_Op<"r2s_copy", [MemoryEffects<[MemWrite]>]> {
+  let summary = "copy a register-resident tensor into a shared-memory tile";
+  let description = [{
+    Stores `src`, whose values live in registers in a distributed layout, into
+    the shared-memory tile `dst` covering the same shape.
+
+    When `permute_n` is true, the PH1 register-to-lane shuffle is skipped and
+    each thread's registers are written directly into columns `8 * lane + reg`
+    (pairing with an identically permuted N-dimension operand B for SQMMA).
+  }];
+  let arguments = (ins TT_Tensor:$src, TTG_MemDescType:$dst,
+                       DefaultValuedAttr<BoolAttr, "false">:$permute_n);
+  let results = (outs);
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
+  let hasVerifier = 1;
+}
+
 def MUSATLE_BarrierAllocOp : MUSATLE_Op<"barrier.alloc"> {
   let summary = "declare an mthreads hardware barrier id range";
   let arguments = (ins
@@ -75,6 +92,17 @@ def MUSATLE_PipeCreateOp : MUSATLE_Op<"pipe.create"> {
   );
   let assemblyFormat = "$fields attr-dict `:` type($fields)";
   let hasVerifier = 1;
+}
+
+// Attach an externally allocated EMPTY barrier ring to an existing pipe.
+def MUSATLE_PipeSharedEmptyBarriersOp
+    : MUSATLE_Op<"pipe.shared_empty_barriers"> {
+  let summary = "attach a shared empty barrier ring to a pipe";
+  let arguments = (ins
+    I32:$barriers,
+    StrAttr:$pipe_name
+  );
+  let assemblyFormat = "$barriers attr-dict";
 }
 
 def MUSATLE_PipeWriterAcquireOp : MUSATLE_Op<"pipe.writer_acquire"> {
@@ -216,7 +244,8 @@ def MUSATLE_SqmmaOp : MUSATLE_Op<"sqmma", [
     DefaultValuedAttr<TT_InputPrecisionAttr,
                       "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
     DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-    DefaultValuedAttr<BoolAttr, "true">:$isAsync
+    DefaultValuedAttr<BoolAttr, "true">:$isAsync,
+    DefaultValuedAttr<BoolAttr, "false">:$inlineDesc
   );
   let results = (outs TT_FpIntTensor:$d);
   let assemblyFormat = [{

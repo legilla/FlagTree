@@ -396,7 +396,8 @@ def _expand_tensordesc_kernel_arg(arg, rank: int, metadata, dtype=None):
         elem_type = _musa_tme_dtype_enum(dtype)
         padding = getattr(arg, "padding", "zero")
         constant_fill = _musa_tme_constant_fill(dtype, padding)
-        descriptor = fill_fn(arg.base.data_ptr(), shape, block_shape, elem_size, elem_type, constant_fill)
+        descriptor = fill_fn(arg.base.data_ptr(), shape, block_shape, elem_size, elem_type, constant_fill,
+                             [int(v) for v in strides])
         return [descriptor, *shape, *strides], descriptor
 
     padding = getattr(arg, "padding", None)

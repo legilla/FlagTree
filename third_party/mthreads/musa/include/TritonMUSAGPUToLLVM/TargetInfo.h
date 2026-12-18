@@ -68,6 +68,8 @@ public:
 
   llvm::StringRef getTMELoadIntrinsicName(unsigned rank) const;
 
+  llvm::StringRef getTMEPrefetchIntrinsicName(unsigned rank) const;
+
   void appendTMELoadPolicyOperands(RewriterBase &rewriter, Location loc,
                                    Value cachePolicy, Value innerPersistence,
                                    Value outerPersistence,

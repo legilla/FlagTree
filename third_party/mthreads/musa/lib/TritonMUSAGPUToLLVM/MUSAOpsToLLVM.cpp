@@ -194,6 +194,18 @@ std::optional<int64_t> inferElemBytesFromMemDesc(Type type) {
   return static_cast<int64_t>((bitWidth + 7) / 8);
 }
 
+Value getUnmaskedIssueThreadId(Location loc,
+                               ConversionPatternRewriter &rewriter) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value tid =
+      ::mlir::gpu::ThreadIdOp::create(rewriter, loc, ::mlir::gpu::Dimension::x);
+  tid = arith::IndexCastOp::create(rewriter, loc, i32_ty, tid);
+  if (std::optional<int> startId =
+          getWarpGroupStartThreadId(rewriter.getInsertionBlock()))
+    tid = arith::SubIOp::create(rewriter, loc, tid, b.i32_val(*startId));
+  return tid;
+}
+
 #ifdef __TLE__
 Value buildTMEIssuePredicate(Value userPred, Location loc,
                              ConversionPatternRewriter &rewriter,
@@ -214,7 +226,7 @@ Value buildTMEIssuePredicate(Value userPred, Location loc,
                                                ::mlir::gpu::Dimension::x);
     threadId = arith::IndexCastOp::create(rewriter, loc, i32_ty, threadId);
   } else {
-    threadId = getThreadId(rewriter, loc);
+    threadId = getUnmaskedIssueThreadId(loc, rewriter);
   }
   // The explicit MP31 collective issue mode keeps a TME transaction's
   // add-trans/copy/arrival region warp-uniform. Init-arrival is a separate
@@ -236,7 +248,7 @@ Value buildTMEIssuePredicate(Value userPred, Location loc,
 Value buildTMEIssuePredicate(Value userPred, Location loc,
                              ConversionPatternRewriter &rewriter) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value threadId = getThreadId(rewriter, loc);
+  Value threadId = getUnmaskedIssueThreadId(loc, rewriter);
   Value issuerPred = b.icmp_eq(threadId, b.i32_val(0));
   return b.and_(userPred, issuerPred);
 }
@@ -640,6 +652,92 @@ struct WaitBarrierOpConversion
   }
 };
 
+struct AsyncTMEPrefetchOpConversion
+    : public ConvertOpToLLVMPattern<triton::musa::AsyncTMEPrefetchOp> {
+  AsyncTMEPrefetchOpConversion(LLVMTypeConverter &converter,
+                               PatternBenefit benefit,
+                               const triton::MUSA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern<triton::musa::AsyncTMEPrefetchOp>(converter,
+                                                                 benefit),
+        targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(triton::musa::AsyncTMEPrefetchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto coordRank = adaptor.getCoord().size();
+    auto blockShape = op.getBlockShape();
+    if (coordRank == 0 || coordRank > 5 || blockShape.size() != coordRank)
+      return op.emitError("MUSA async_tme_prefetch expects coord/blockShape "
+                          "rank in [1, 5] to match");
+    StringRef intrinsic = targetInfo.getTMEPrefetchIntrinsicName(
+        static_cast<unsigned>(coordRank));
+    if (intrinsic.empty())
+      return op.emitError("MUSA async_tme_prefetch unsupported rank");
+
+    Value blockDim = materializeTMEBlockShape(loc, blockShape, rewriter);
+    Value blockPos = materializeTMECoord(loc, adaptor.getCoord(), rewriter);
+    if (!blockDim || !blockPos)
+      return op.emitError(
+          "unable to materialize TME prefetch coord/blockShape");
+
+    auto cacheAttr =
+        op->getAttrOfType<triton::musa::TMEL2CachePolicyAttr>("cachePolicy");
+    auto innerAttr =
+        op->getAttrOfType<triton::musa::TMEPersistenceAttr>("innerPersistence");
+    auto outerAttr =
+        op->getAttrOfType<triton::musa::TMEPersistenceAttr>("outerPersistence");
+    if (!cacheAttr || !innerAttr || !outerAttr)
+      return op.emitError("missing typed TME prefetch policy attrs");
+
+    Value descAddr = normalizeTMEDescriptorAddr(
+        adaptor.getDesc(), op.getDesc().getType(), loc, rewriter);
+#ifdef __TLE__
+    Value launchPred =
+        buildTMEIssuePredicate(adaptor.getPred(), loc, rewriter, op);
+#else
+    Value launchPred = buildTMEIssuePredicate(adaptor.getPred(), loc, rewriter);
+#endif // __TLE__
+
+    Block *currentBlock = rewriter.getInsertionBlock();
+    Block *afterCall =
+        rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
+    Block *trueBlock = rewriter.createBlock(afterCall);
+    rewriter.setInsertionPointToEnd(currentBlock);
+    LLVM::CondBrOp::create(rewriter, loc, launchPred, trueBlock, afterCall);
+    rewriter.setInsertionPointToStart(trueBlock);
+    auto prefetchEnum = [&](int32_t v) -> Value {
+      return mlir::arith::ConstantIntOp::create(rewriter, loc, v, 32);
+    };
+    SmallVector<Value> operands = {descAddr,        blockDim,
+                                   blockPos,        prefetchEnum(2),
+                                   prefetchEnum(2), prefetchEnum(0)};
+    SmallVector<Type> argTys;
+    for (Value v : operands)
+      argTys.push_back(v.getType());
+    auto fnTy = LLVM::LLVMFunctionType::get(
+        LLVM::LLVMVoidType::get(rewriter.getContext()), argTys,
+        /*isVarArg=*/false);
+    MLIRContext *ctx = rewriter.getContext();
+    Operation *top = rewriter.getBlock()->getParentOp();
+    auto fn = ::mlir::SymbolTable::lookupNearestSymbolFrom<LLVM::LLVMFuncOp>(
+        top, StringAttr::get(ctx, intrinsic));
+    if (!fn) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(
+          top->getParentOfType<ModuleOp>().getBody());
+      fn = LLVM::LLVMFuncOp::create(rewriter, loc, intrinsic, fnTy);
+    }
+    LLVM::CallOp::create(rewriter, loc, fn, operands);
+    LLVM::BrOp::create(rewriter, loc, afterCall);
+    rewriter.setInsertionPointToEnd(afterCall);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  const triton::MUSA::TargetInfo &targetInfo;
+};
+
 struct AsyncTMECopyGlobalToLocalOpConversion
     : public ConvertOpToLLVMPattern<triton::musa::AsyncTMECopyGlobalToLocalOp> {
   AsyncTMECopyGlobalToLocalOpConversion(
@@ -723,7 +821,8 @@ struct AsyncTMECopyGlobalToLocalOpConversion
 #endif // __TLE__
 #ifdef __TLE__
     auto plannedSegments = triton::musa::getTLETMECopySegments(
-        dyn_cast<ttg::MemDescType>(op.getResult().getType()), blockShape);
+        dyn_cast<ttg::MemDescType>(op.getResult().getType()), blockShape,
+        /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax"));
     if (failed(plannedSegments))
       return op.emitError("unsupported TLE TME load physical shared layout");
 #else
@@ -846,7 +945,8 @@ struct AsyncTMECopyLocalToGlobalOpConversion
 
 #ifdef __TLE__
     auto storeSegments = triton::musa::getTLETMECopySegments(
-        dyn_cast<ttg::MemDescType>(op.getSrc().getType()), blockShape);
+        dyn_cast<ttg::MemDescType>(op.getSrc().getType()), blockShape,
+        /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax"));
     if (failed(storeSegments))
       return op.emitError("unsupported TLE TME store physical shared layout");
 #endif // __TLE__
@@ -1055,6 +1155,8 @@ void mlir::triton::MUSA::populateMUSAOpsToLLVMPatterns(
           typeConverter, benefit);
   patterns.add<AsyncTMECopyGlobalToLocalOpConversion>(typeConverter, benefit,
                                                       targetInfo);
+  patterns.add<AsyncTMEPrefetchOpConversion>(typeConverter, benefit,
+                                             targetInfo);
 #ifdef __TLE__
   patterns.add<WarpArriveBarrierOpConversion>(typeConverter, benefit);
 #endif // __TLE__

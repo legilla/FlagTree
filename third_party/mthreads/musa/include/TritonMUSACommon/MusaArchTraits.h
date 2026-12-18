@@ -180,6 +180,7 @@ enum class MusaTMELoadOperandLayout {
 struct MusaTMEArchTraits {
   MusaArch arch;
   llvm::ArrayRef<llvm::StringRef> loadIntrinsicNames;
+  llvm::ArrayRef<llvm::StringRef> prefetchIntrinsicNames;
   MusaTMELoadOperandLayout loadOperandLayout;
 };
 
@@ -190,8 +191,15 @@ inline constexpr llvm::StringRef kTMELoadIntrinsicNamesPH1[] = {
     "llvm.musa.tme.ld.tile.3d", "llvm.musa.tme.ld.tile.4d",
     "llvm.musa.tme.ld.tile.5d"};
 
+inline constexpr llvm::StringRef kTMEPrefetchIntrinsicNamesPH1[] = {
+    "llvm.musa.tme.tile.prefetch.only.1d",
+    "llvm.musa.tme.tile.prefetch.only.2d",
+    "llvm.musa.tme.tile.prefetch.only.3d",
+    "llvm.musa.tme.tile.prefetch.only.4d",
+    "llvm.musa.tme.tile.prefetch.only.5d"};
+
 inline const MusaTMEArchTraits kMusaTMEArchTraitsPH1 = {
-    MusaArch::PH1, kTMELoadIntrinsicNamesPH1,
+    MusaArch::PH1, kTMELoadIntrinsicNamesPH1, kTMEPrefetchIntrinsicNamesPH1,
     MusaTMELoadOperandLayout::Persistence};
 
 } // namespace detail

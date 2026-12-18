@@ -5,6 +5,7 @@ add_triton_library(MUSATLETransforms
   LowerBarrierOperations.cpp
   LowerExclusiveCumsum.cpp
   LowerPipe.cpp
+  LowerR2SCopy.cpp
   LowerSqmma.cpp
   LowerTMETransactions.cpp
   LowerWarpSpecialize.cpp

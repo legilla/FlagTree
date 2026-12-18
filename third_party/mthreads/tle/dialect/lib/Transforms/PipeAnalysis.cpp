@@ -446,8 +446,11 @@ static LogicalResult verifyCommonContract(Operation *op) {
     for (unsigned previous = 0; previous < index; ++previous) {
       if (name == dyn_cast<StringAttr>(fieldNames[previous]))
         return op->emitOpError("requires unique payload field names");
-      if (root == getMemDescRoot(fields[previous]))
-        return op->emitOpError("requires distinct payload field memdesc roots");
+      if (root == getMemDescRoot(fields[previous]) &&
+          fields[index].getType() == fields[previous].getType())
+        return op->emitOpError(
+            "requires distinct payload field memdesc roots (a union needs "
+            "fields with differing memdesc types)");
     }
   }
   return success();
@@ -466,8 +469,12 @@ static FailureOr<int32_t> getTransactionBytes(ttg::TMACopyOp copy) {
     return failure();
   }
   auto blockTy = descTy.getSignlessBlockType();
-  if (blockTy.getShape() != memDescTy.getShape() ||
-      blockTy.getElementType() != memDescTy.getElementType()) {
+  const bool rankRelax = copy->hasAttr("musa_tle.tma_rank_relax");
+  const bool shapeOk =
+      rankRelax ? musa::hasCompatibleTMERankRelaxShape(blockTy.getShape(),
+                                                       memDescTy.getShape())
+                : (blockTy.getShape() == memDescTy.getShape());
+  if (!shapeOk || blockTy.getElementType() != memDescTy.getElementType()) {
     copy.emitOpError("pipe TME descriptor block must match the destination "
                      "slot shape and element type");
     return failure();
@@ -693,6 +700,24 @@ private:
                                 PipeBarrierStorageOwner::Pipe,
                                 Value()};
       state->barrierPlan.hasCloseState = false;
+      if (auto pipeName = create->getAttrOfType<StringAttr>("pipe_name")) {
+        Value sharedEmpty;
+        Operation *scope = create->getParentOfType<tt::FuncOp>();
+        if (!scope)
+          scope = create->getParentOfType<ModuleOp>();
+        scope->walk([&](musa_tle::PipeSharedEmptyBarriersOp bind) {
+          if (!sharedEmpty && bind.getPipeName() == pipeName.getValue())
+            sharedEmpty = bind.getBarriers();
+        });
+        if (sharedEmpty) {
+          if (!state->barrierPlan.empty)
+            return create.emitOpError(
+                "shared empty barriers require a cyclic pipe");
+          state->barrierPlan.empty->storageOwner =
+              PipeBarrierStorageOwner::External;
+          state->barrierPlan.empty->externalStorage = sharedEmpty;
+        }
+      }
 
       auto fieldNames = create->getAttrOfType<ArrayAttr>("field_names");
       for (auto [index, field] : llvm::enumerate(create.getFields())) {
@@ -1016,6 +1041,7 @@ private:
   // consumer's control flow or of initialization of every payload byte.
   LogicalResult collectCommitEffects(PipeState &state, PipeCommitGroup &group) {
     llvm::DenseSet<Operation *> seen;
+    bool crossedAnyCommit = false;
     auto record = [&](Operation *op) -> LogicalResult {
       if (!seen.insert(op).second)
         return success();
@@ -1041,8 +1067,30 @@ private:
       auto field = llvm::find_if(state.fields, [&](const PipeFieldState &f) {
         return f.memdescRoot == root;
       });
-      if (field == state.fields.end())
+      if (field == state.fields.end()) {
+        if (!crossedAnyCommit && kind == PipeTransportKind::TME &&
+            op->hasAttr(musa::kTLEDeclaredGroupAttr) &&
+            !claimedGroupedTMECopies.contains(op)) {
+          auto copy = cast<ttg::TMACopyOp>(op);
+          if (copy.getCompletionBarrier())
+            return success();
+          auto placement = getEndpointPlacement(op);
+          if (failed(placement))
+            return failure();
+          if (!samePlacement(state.endpoints.front(), *placement))
+            return success();
+          auto transactionBytes = getTransactionBytes(copy);
+          if (failed(transactionBytes))
+            return failure();
+          claimedGroupedTMECopies.insert(op);
+          group.completionSources.push_back(
+              {kind, op,
+               /*destinationField=*/static_cast<unsigned>(state.fields.size()),
+               group.stage, PipeCoveredRegion{}, *transactionBytes,
+               PipeBarrierStorageOwner::Pipe, 0, Value{}});
+        }
         return success();
+      }
       auto stage = getSingleStageIndex(target);
       // An imprecise synchronous write can be published by the whole writer
       // partition. Async operations need a definite slot to bind completion.
@@ -1136,6 +1184,8 @@ private:
           if (isa<PipeCreateOp, PipeReaderWaitOp>(previous))
             return success();
         }
+        if (isa<PipeWriterCommitOp>(previous))
+          crossedAnyCommit = true;
         if (failed(visit(previous)))
           return failure();
       }
@@ -1579,6 +1629,7 @@ private:
   llvm::DenseMap<Value, SmallVector<unsigned>> definitionsByFirstRoot;
   llvm::DenseMap<Operation *, PipeState *> externalBarrierOwners;
   llvm::DenseSet<Operation *> pipeExternalTMECopies;
+  llvm::DenseSet<Operation *> claimedGroupedTMECopies;
 };
 
 FailureOr<std::unique_ptr<PipeAnalysisResult>>

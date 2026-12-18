@@ -1,5 +1,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -10,8 +11,11 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
+#include <limits>
+#include <optional>
 
 // Provide custom directive handlers for declarative assemblyFormat.
 // They must be visible before including the generated op classes.
@@ -444,6 +448,94 @@ struct CanonicalizeConvertFromConvert
   }
 };
 
+struct CanonicalizeConvertThroughElementwise
+    : public mlir::OpRewritePattern<ConvertLayoutOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+private:
+  static bool isConvertTransportable(Operation *f) {
+    static const llvm::StringSet<> kTransportable = {
+        "arith.addf",  "arith.subf",     "arith.mulf",     "arith.divf",
+        "arith.remf",  "arith.maximumf", "arith.minimumf", "arith.addi",
+        "arith.subi",  "arith.muli",     "arith.divsi",    "arith.divui",
+        "arith.remsi", "arith.remui",    "arith.andi",     "arith.ori",
+        "arith.xori",  "arith.shli",     "arith.shrsi",    "arith.shrui",
+        "math.sqrt",   "math.rsqrt",     "math.exp",       "math.exp2",
+        "math.log",    "math.log2",      "math.abs",       "math.floor",
+        "math.ceil",   "math.round",     "math.trunc",     "math.sin",
+        "math.cos",    "math.tan",       "math.atan",      "math.atan2",
+        "math.powf",   "math.fma",
+    };
+    return kTransportable.contains(f->getName().getStringRef());
+  }
+
+public:
+  mlir::LogicalResult
+  matchAndRewrite(ConvertLayoutOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op->getAttrs().empty())
+      return failure();
+    auto srcType = op.getSrc().getType();
+    auto dstType = op.getType();
+    Operation *f = op.getSrc().getDefiningOp();
+    if (!f || !isConvertTransportable(f))
+      return failure();
+    if (f->getNumResults() != 1 || f->getNumRegions() != 0 ||
+        f->getNumSuccessors() != 0 || f->getNumOperands() == 0 ||
+        f->hasTrait<mlir::OpTrait::AttrSizedOperandSegments>() ||
+        !mlir::isMemoryEffectFree(f))
+      return failure();
+    for (Value operand : f->getOperands())
+      if (operand.getType() != srcType)
+        return failure();
+    auto srcTensor = cast<RankedTensorType>(srcType);
+    auto dstTensor = cast<RankedTensorType>(dstType);
+    if (mlir::isa<DotOperandEncodingAttr>(dstTensor.getEncoding()) &&
+        (mlir::isa<NvidiaMmaEncodingAttr>(srcTensor.getEncoding()) ||
+         mlir::isa<MUSASqmmaEncodingAttr>(srcTensor.getEncoding())))
+      return failure();
+
+    auto isInverse = [&](Value operand) -> ConvertLayoutOp {
+      auto sub = operand.getDefiningOp<ConvertLayoutOp>();
+      if (!sub || sub.getType() != srcType || sub.getSrc().getType() != dstType)
+        return {};
+      if (!sub->getAttrs().empty())
+        return {};
+      return sub;
+    };
+
+    unsigned pushed = 0;
+    unsigned cancellable = 0;
+    const bool fSingleUse = f->hasOneUse();
+    for (Value operand : f->getOperands()) {
+      if (auto sub = isInverse(operand)) {
+        if (fSingleUse && sub->hasOneUse())
+          ++cancellable;
+      } else {
+        ++pushed;
+      }
+    }
+    if (pushed >= cancellable + 1)
+      return failure();
+
+    llvm::SmallVector<Value, 4> newOperands;
+    for (Value operand : f->getOperands()) {
+      if (auto sub = isInverse(operand)) {
+        newOperands.push_back(sub.getSrc());
+      } else {
+        newOperands.push_back(
+            ConvertLayoutOp::create(rewriter, op.getLoc(), dstType, operand));
+      }
+    }
+    Operation *newF = f->clone();
+    rewriter.insert(newF);
+    newF->setOperands(newOperands);
+    newF->getResult(0).setType(dstType);
+    rewriter.replaceOp(op, newF->getResult(0));
+    return success();
+  }
+};
+
 void ConvertLayoutOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                                   MLIRContext *context) {
   patterns.add<CanonicalizeConvertFromConvert>(context);
@@ -455,6 +547,7 @@ void ConvertLayoutOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
   patterns.add<CanonicalizeConvertFromLocalStore>(context);
   patterns.add<CanonicalizeConvertFromSplit>(context);
   patterns.add<CanonicalizeConvertFromTMEMStore>(context);
+  patterns.add<CanonicalizeConvertThroughElementwise>(context);
 }
 
 LogicalResult Fp4ToFpOp::verify() {
@@ -953,7 +1046,29 @@ LogicalResult TMACopyOp::verify() {
     return emitOpError("expects ")
            << blockTy.getRank() << " indices, got " << getIndices().size();
   }
-  if (memDescTy.getShape() != blockTy.getShape()) {
+  const bool rankRelax = (*this)->hasAttr("musa_tle.tma_rank_relax");
+  if (rankRelax) {
+    auto checkedProduct =
+        [](ArrayRef<int64_t> shape) -> std::optional<int64_t> {
+      if (shape.empty())
+        return std::nullopt;
+      int64_t total = 1;
+      constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+      for (int64_t dim : shape) {
+        if (dim <= 0 || total > kMax / dim)
+          return std::nullopt;
+        total *= dim;
+      }
+      return total;
+    };
+    auto memDescCount = checkedProduct(memDescTy.getShape());
+    auto blockCount = checkedProduct(blockTy.getShape());
+    if (!memDescCount || !blockCount || *memDescCount != *blockCount ||
+        memDescTy.getShape().back() != blockTy.getShape().back()) {
+      return emitOpError("rank-relaxed memdesc shape must preserve element "
+                         "count and trailing dim of descriptor block shape");
+    }
+  } else if (memDescTy.getShape() != blockTy.getShape()) {
     return emitOpError("memdesc shape must match descriptor block shape");
   }
   if (memDescTy.getElementType() != blockTy.getElementType()) {

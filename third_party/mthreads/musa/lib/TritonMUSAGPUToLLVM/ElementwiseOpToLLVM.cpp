@@ -849,6 +849,51 @@ struct ExpOpConversionApprox
   }
 };
 
+struct Exp2OpConversionApprox
+    : ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversionApprox> {
+  using Base =
+      ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversionApprox>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    if (!op->hasAttr("musa.approx_exp2") ||
+        getIntOrFloatOrPtrBitWidth(elemTy) != 32)
+      return {};
+
+    TritonLLVMOpBuilder b(loc, rewriter);
+    constexpr unsigned kBurstWidth = 4;
+    unsigned count = std::min<unsigned>(kBurstWidth, operands.size());
+    Type vec4Ty = vec_ty(f32_ty, kBurstWidth);
+    Value vec = b.undef(vec4Ty);
+    for (unsigned i = 0; i < kBurstWidth; ++i) {
+      Value elem = i < count ? operands[i][0] : b.f32_val(0.0f);
+      vec = b.insert_element(vec4Ty, vec, elem, b.i32_val(i));
+    }
+
+    Type funcType = LLVM::LLVMFunctionType::get(vec4Ty, {vec4Ty});
+    LLVM::LLVMFuncOp funcOp = appendOrGetExternFuncOp(
+        rewriter, op, "llvm.musa.exp2.f.bst4", funcType);
+    // Match Exp2OpConversionBurst2: register-only hardware intrinsic.
+    funcOp.setMemoryEffectsAttr(LLVM::MemoryEffectsAttr::get(
+        rewriter.getContext(),
+        SmallVector<LLVM::ModRefInfo>(6, LLVM::ModRefInfo::NoModRef)));
+    funcOp.setNoUnwind(true);
+    Value resVec =
+        LLVM::createLLVMCallOp(rewriter, loc, funcOp, ValueRange{vec})
+            .getResult();
+
+    SmallVector<Value> ret;
+    ret.reserve(count);
+    for (unsigned i = 0; i < count; ++i)
+      ret.push_back(b.extract_element(f32_ty, resVec, b.i32_val(i)));
+    return ret;
+  }
+};
+
 } // namespace
 
 void mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
@@ -892,9 +937,13 @@ void mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
                                        priorityBenefit);
   patterns.add<ExpOpConversionApprox>(typeConverter, axisInfoAnalysis,
                                       priorityBenefit);
-  if (computeCapability >= 31)
+  if (computeCapability >= 31) {
+    patterns.add<Exp2OpConversionApprox>(
+        typeConverter, axisInfoAnalysis,
+        PatternBenefit(priorityBenefit.getBenefit() + 1));
     patterns.add<Exp2OpConversionBurst2>(typeConverter, axisInfoAnalysis,
                                          priorityBenefit);
+  }
   if (computeCapability >= 31)
     patterns.add<Fp32VectorIntrinsic<math::FmaOp>,
                  Fp32VectorIntrinsic<arith::MaxNumFOp>,

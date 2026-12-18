@@ -439,7 +439,8 @@ struct ConvertTritonMUSAGPUToLLVM
         return WalkResult::advance();
       }
       if (failed(triton::musa::getTLETMECopySegments(
-              dyn_cast<triton::gpu::MemDescType>(shared.getType()), shape))) {
+              dyn_cast<triton::gpu::MemDescType>(shared.getType()), shape,
+              /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax")))) {
         op->emitError(
             "unsupported TLE TME physical shared layout or block shape");
         return WalkResult::interrupt();
@@ -605,6 +606,7 @@ struct ConvertTritonMUSAGPUToLLVM
       mlir::triton::convertOpTypes(op, typeConverter);
 
     if (!staticWarpSpecializeOps.empty()) {
+      mlir::makeAllWarpGroupsIsolatedFromAbove(mod);
       OpPassManager cleanup;
       cleanup.addPass(createReconcileUnrealizedCastsPass());
       if (failed(runPipeline(cleanup, mod)))

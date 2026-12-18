@@ -322,6 +322,9 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
+    constexpr char reuseExclusiveAttr[] = "musa_tle.reuse_exclusive";
+    if (Attribute reuse = op->getAttr(reuseExclusiveAttr))
+      alloc->setAttr(reuseExclusiveAttr, reuse);
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))

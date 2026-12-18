@@ -36,6 +36,16 @@ def TritonMUSAGPUTLEOptimizeLocalPointerLoads
   ];
 }
 
+def TritonMUSAGPUTLELowerR2SCopy
+    : Pass<"tritonmusa-tle-lower-r2s-copy", "mlir::ModuleOp"> {
+  let summary = "Lower musa_tle.r2s_copy to ttg.local_store";
+  let dependentDialects = [
+    "mlir::triton::gpu::TritonGPUDialect",
+    "mlir::triton::TritonDialect",
+    "mlir::triton::musa_tle::MUSATLEDialect"
+  ];
+}
+
 def TritonMUSAGPUTLEOptimizeLocalPointerStores
     : Pass<"tritonmusa-tle-optimize-local-pointer-stores", "mlir::ModuleOp"> {
   let summary = "Rewrite full-view local pointer stores to ttg.local_store";

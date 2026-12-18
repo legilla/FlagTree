@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
+
 import triton.language.core as tl
 
 from .. import types as tle
@@ -98,9 +100,21 @@ def normalize_cache_policy(cache_policy):
     return tuple(_TME_CACHE_POLICIES.index(value) for value in (cache_policy.inner, cache_policy.outer))
 
 
-def validate_descriptor_copy(desc, buffer, shape, offsets):
+def validate_descriptor_copy(desc, buffer, shape, offsets, rank_relax: bool = False):
     shape = normalize_copy_shape(shape)
-    validate_copy_buffer(buffer, shape)
+    if rank_relax:
+        if not isinstance(buffer, tle.buffered_tensor):
+            raise ValueError(f"buffer must be a tle.gpu.buffered_tensor, but got {type(buffer)}")
+        if buffer.type.storage != tle.smem:
+            raise ValueError("MUSA TLE copy only supports tle.gpu.smem buffers")
+        buffer_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in buffer.type.shape)
+        if (not shape or not buffer_shape or math.prod(buffer_shape) != math.prod(shape)
+                or buffer_shape[-1] != shape[-1]):
+            raise ValueError(
+                f"rank_relax copy shape {shape} must preserve element count and trailing dim of buffer shape {buffer_shape}"
+            )
+    else:
+        validate_copy_buffer(buffer, shape)
     desc_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in desc.block_shape)
     if desc_shape != shape:
         raise ValueError(f"copy shape {shape} must match tensor descriptor block shape {desc_shape}")
@@ -110,13 +124,29 @@ def validate_descriptor_copy(desc, buffer, shape, offsets):
     return normalize_offsets(offsets, len(desc_shape))
 
 
-def tmacopy(src, dst, direction, shape, offsets, barrier=None, cache_policy=None, _semantic=None) -> None:
+def tmacopy(
+    src,
+    dst,
+    direction,
+    shape,
+    offsets,
+    barrier=None,
+    cache_policy=None,
+    _semantic=None,
+    group=-1,
+    rank_relax: bool = False,
+) -> None:
     desc = src if direction.name == "GM_TO_LOCAL" else dst
     buffer = dst if direction.name == "GM_TO_LOCAL" else src
-    offsets = validate_descriptor_copy(desc, buffer, shape, offsets)
+    offsets = validate_descriptor_copy(desc, buffer, shape, offsets, rank_relax=rank_relax)
     offset_values = _semantic._convert_to_ir_values(offsets, require_i64=False)
     if not hasattr(_semantic.builder, "create_tma_copy"):
         raise RuntimeError("TLE TMA copy builder binding is not available")
+    extra_kwargs = {}
+    if group >= 0:
+        extra_kwargs["groupId"] = int(group)
+    if rank_relax:
+        extra_kwargs["rankRelax"] = True
     if barrier is not None:
         if direction.name != "GM_TO_LOCAL":
             raise ValueError("TMA copy barrier is only supported for global-to-shared TMA copy")
@@ -124,7 +154,30 @@ def tmacopy(src, dst, direction, shape, offsets, barrier=None, cache_policy=None
             raise ValueError("TMA copy barrier must be an indexed tle.gpu barrier slot")
         if barrier.expect_bytes is None or int(barrier.expect_bytes) <= 0:
             raise ValueError("TMA copy barrier must have positive expect_bytes")
-        _semantic.builder.create_tma_copy(src.handle, dst.handle, offset_values, barrier.handle,
-                                          int(barrier.expect_bytes), cache_policy)
+        _semantic.builder.create_tma_copy(
+            src.handle,
+            dst.handle,
+            offset_values,
+            barrier.handle,
+            int(barrier.expect_bytes),
+            cache_policy,
+            **extra_kwargs,
+        )
         return
-    _semantic.builder.create_tma_copy(src.handle, dst.handle, offset_values, cachePolicy=cache_policy)
+    _semantic.builder.create_tma_copy(
+        src.handle,
+        dst.handle,
+        offset_values,
+        cachePolicy=cache_policy,
+        **extra_kwargs,
+    )
+
+
+def tmaprefetch(src, offsets, block_shape, _semantic=None) -> None:
+    """Warm L2 with the tile the next pipeline stage will copy."""
+    shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in block_shape)
+    offset_values = normalize_offsets(offsets, len(shape))
+    offset_values = _semantic._convert_to_ir_values(offset_values, require_i64=False)
+    if not hasattr(_semantic.builder, "create_tma_prefetch"):
+        raise RuntimeError("TLE TMA prefetch builder binding is not available")
+    _semantic.builder.create_tma_prefetch(src.handle, offset_values, list(shape))

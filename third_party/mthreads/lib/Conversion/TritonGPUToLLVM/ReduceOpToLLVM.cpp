@@ -1,9 +1,11 @@
 #include "ReduceScanCommon.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include <string>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -13,6 +15,89 @@ using ::mlir::triton::gpu::DistributedEncodingTrait;
 using ::mlir::triton::gpu::getOrder;
 using ::mlir::triton::gpu::getThreadOrder;
 using ::mlir::triton::gpu::getTotalElemsPerThread;
+
+namespace {
+enum class BstCombine { None, Add, Max };
+
+inline int getMusaComputeCapability(ModuleOp module) {
+  auto targetAttr =
+      module->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName);
+  if (!targetAttr)
+    return -1;
+  StringRef ref = targetAttr.strref();
+  if (!ref.starts_with("musa:"))
+    return -1;
+  StringRef arch = ref.drop_front(5);
+  if (arch.starts_with("ph1"))
+    return 31;
+  int computeCapability = -1;
+  if (arch.getAsInteger(10, computeCapability))
+    return -1;
+  return computeCapability;
+}
+
+inline bool reduceBstEnabled(Operation *op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  if (!module || getMusaComputeCapability(module) < 31)
+    return false;
+  auto attr = module->getAttrOfType<IntegerAttr>("musa.reduce_bst");
+  return attr && attr.getInt() != 0;
+}
+
+inline BstCombine classifyBstCombine(triton::ReduceOp op) {
+  if (op.getNumOperands() != 1)
+    return BstCombine::None;
+  Block &block = op.getCombineOp().front();
+  if (block.getNumArguments() != 2 || block.getOperations().size() != 2)
+    return BstCombine::None;
+  Operation &bin = block.front();
+  if (bin.getNumOperands() != 2 || bin.getNumResults() != 1)
+    return BstCombine::None;
+  if (bin.getOperand(0) != block.getArgument(0) ||
+      bin.getOperand(1) != block.getArgument(1))
+    return BstCombine::None;
+  if (!bin.getResult(0).getType().isF32())
+    return BstCombine::None;
+  if (isa<arith::AddFOp>(bin))
+    return BstCombine::Add;
+  if (isa<arith::MaxNumFOp>(bin))
+    return BstCombine::Max;
+  return BstCombine::None;
+}
+
+inline Value packF32(TritonLLVMOpBuilder &b, Type f32Ty, unsigned width,
+                     ValueRange vals) {
+  Type vecTy = VectorType::get(width, f32Ty);
+  Value vec = b.undef(vecTy);
+  for (unsigned i = 0; i < width; ++i)
+    vec = b.insert_element(vecTy, vec, vals[i], b.i32_val(i));
+  return vec;
+}
+
+inline SmallVector<Value> unpackF32(TritonLLVMOpBuilder &b, Type f32Ty,
+                                    unsigned width, Value vec) {
+  SmallVector<Value> out;
+  out.reserve(width);
+  for (unsigned i = 0; i < width; ++i)
+    out.push_back(b.extract_element(f32Ty, vec, b.i32_val(i)));
+  return out;
+}
+
+inline Value bstCall(Location loc, ConversionPatternRewriter &rewriter,
+                     Operation *anchor, BstCombine kind, unsigned width,
+                     Value lhs, Value rhs) {
+  Type vecTy = VectorType::get(width, rewriter.getF32Type());
+  std::string name =
+      (kind == BstCombine::Add)
+          ? "llvm.musa.add.f.bst" + std::to_string(width) + ".src01"
+          : "llvm.musa.max.f.bst" + std::to_string(width) + ".src02";
+  Type fnTy = LLVM::LLVMFunctionType::get(vecTy, {vecTy, vecTy});
+  LLVM::LLVMFuncOp fn = ::mlir::triton::gpu::appendOrGetExternFuncOp(
+      rewriter, anchor, name, fnTy);
+  return LLVM::createLLVMCallOp(rewriter, loc, fn, ValueRange{lhs, rhs})
+      .getResult();
+}
+} // namespace
 
 namespace {
 struct ReduceOpConversion
@@ -32,7 +117,6 @@ public:
            "Unexpected srcLayout in ReduceOpConversion");
     Location loc = op->getLoc();
 
-    auto srcValues = unpackInputs(loc, op, adaptor, rewriter);
     std::map<SmallVector<unsigned>, SmallVector<Value>> accs;
     std::map<SmallVector<unsigned>, SmallVector<Value>> indices;
 #ifdef __TLE__
@@ -47,6 +131,7 @@ public:
       // All logical values along this axis are equal by the preserved
       // constancy contract. Any locally owned representative gives the same
       // idempotent maxnum result; no lane exchange is required.
+      auto srcValues = unpackInputs(loc, op, adaptor, rewriter);
       auto type = op.getInputTypes()[0];
       auto offsets = emitOffsetForLayout(helper.getSrcLayout(), type);
       for (unsigned i = 0; i < offsets.size(); ++i) {
@@ -59,6 +144,7 @@ public:
       return success();
     }
 #endif
+    auto srcValues = unpackInputs(loc, op, adaptor, rewriter);
     // First reduce all the values along axis within each thread.
     reduceWithinThreads(helper, srcValues, accs, indices, rewriter);
 
@@ -164,6 +250,48 @@ private:
     auto *combineOp = &op.getCombineOp();
     auto srcIndices = emitIndices(op.getLoc(), rewriter, targetInfo,
                                   helper.getSrcLayout(), operandType, true);
+    BstCombine bstKind =
+        reduceBstEnabled(op) ? classifyBstCombine(op) : BstCombine::None;
+    if (bstKind != BstCombine::None) {
+      TritonLLVMOpBuilder b(op.getLoc(), rewriter);
+      Type f32Ty = rewriter.getF32Type();
+      llvm::MapVector<SmallVector<unsigned>, SmallVector<Value>> grouped;
+      for (const auto &[_, i] : uniqueOffsets) {
+        SmallVector<unsigned> key = offsets[i];
+        key[op.getAxis()] = 0;
+        if (grouped.find(key) == grouped.end()) {
+          grouped[key] = SmallVector<Value>();
+          indices[key] = srcIndices[i];
+        }
+        grouped[key].push_back(srcValues[i][0]);
+      }
+      for (auto &[key, vals] : grouped) {
+        SmallVector<Value> cur(vals.begin(), vals.end());
+        while (cur.size() >= 8) {
+          Value lo = packF32(b, f32Ty, 4, ArrayRef<Value>(cur.data(), 4));
+          Value hi = packF32(b, f32Ty, 4, ArrayRef<Value>(cur.data() + 4, 4));
+          Value packed = bstCall(op.getLoc(), rewriter, op.getOperation(),
+                                 bstKind, 4, lo, hi);
+          SmallVector<Value> next = unpackF32(b, f32Ty, 4, packed);
+          next.append(cur.begin() + 8, cur.end());
+          cur = std::move(next);
+        }
+        if (cur.size() == 4) {
+          Value lo = packF32(b, f32Ty, 2, ArrayRef<Value>(cur.data(), 2));
+          Value hi = packF32(b, f32Ty, 2, ArrayRef<Value>(cur.data() + 2, 2));
+          Value packed = bstCall(op.getLoc(), rewriter, op.getOperation(),
+                                 bstKind, 2, lo, hi);
+          cur = unpackF32(b, f32Ty, 2, packed);
+        }
+        SmallVector<Value> acc;
+        for (Value v : cur) {
+          SmallVector<Value> one{v};
+          accumulate(op.getLoc(), rewriter, *combineOp, acc, one);
+        }
+        accs[key] = acc;
+      }
+      return;
+    }
 #ifdef __TLE__
     // Vectorize independent row sums only; preserve each row's exact scalar
     // reduction order and retain the existing cross-lane reduction below.

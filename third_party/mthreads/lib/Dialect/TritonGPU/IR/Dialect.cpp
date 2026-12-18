@@ -4419,6 +4419,13 @@ std::optional<int> triton::gpu::maybeLookupNumWarps(Operation *op) {
                  dyn_cast<WarpSpecializePartitionsOp>(op->getParentOp())) {
     unsigned idx = op->getParentRegion()->getRegionNumber();
     return partitions.getParentOp().getPartitionNumWarps()[idx];
+  } else if (auto ws = dyn_cast<WarpSpecializeOp>(op->getParentOp())) {
+    unsigned idx = op->getParentRegion()->getRegionNumber();
+    if (idx > 0) {
+      auto partitionWarps = ws.getPartitionNumWarps();
+      if (static_cast<size_t>(idx - 1) < partitionWarps.size())
+        return partitionWarps[idx - 1];
+    }
   }
   if (Operation *parent = op->getParentOp())
     return maybeLookupNumWarps(parent);

@@ -630,9 +630,9 @@ static LinearLayout extendRegLayoutToPhysShape(const LinearLayout &ll,
   return LinearLayout(canon.getBases(), outDims, /*requireSurjective=*/false);
 }
 
-static LogicalResult lowerPH1SwizzledViaLinearLayout(
+static LogicalResult lowerPH1SwizzledViaLinearLayoutFromLL(
     Location loc, SharedMemoryObject smemObj, MemDescType memDescTy,
-    RankedTensorType regTy,
+    const LinearLayout &rawRegLL,
     ArrayRef<Value> storeVals, // empty for load
     SmallVector<Value> &loadedVals, ConversionPatternRewriter &rewriter,
     const mlir::triton::MUSA::TargetInfo &targetInfo, Type llvmElemTy,
@@ -648,8 +648,7 @@ static LogicalResult lowerPH1SwizzledViaLinearLayout(
   auto kBlock = str_attr("block");
   auto kOffset = str_attr("offset");
   auto sharedLL = getPH1PhysicalSharedLinearLayout(memDescTy);
-  auto regLL = extendRegLayoutToPhysShape(toLinearLayout(regTy), ctx,
-                                          llAccess->physShape);
+  auto regLL = extendRegLayoutToPhysShape(rawRegLL, ctx, llAccess->physShape);
   auto cvt = regLL.invertAndCompose(sharedLL);
   if (!cvt.isTrivialOver({kBlock}))
     return failure();
@@ -663,6 +662,18 @@ static LogicalResult lowerPH1SwizzledViaLinearLayout(
       /*paddingShifts=*/{}, *affineOffset, llAccess->maskSpanElems, rewriter,
       targetInfo, static_cast<int>(llAccess->granElems), localLoadOp);
   return success();
+}
+
+static LogicalResult lowerPH1SwizzledViaLinearLayout(
+    Location loc, SharedMemoryObject smemObj, MemDescType memDescTy,
+    RankedTensorType regTy,
+    ArrayRef<Value> storeVals, // empty for load
+    SmallVector<Value> &loadedVals, ConversionPatternRewriter &rewriter,
+    const mlir::triton::MUSA::TargetInfo &targetInfo, Type llvmElemTy,
+    Operation *localLoadOp) {
+  return lowerPH1SwizzledViaLinearLayoutFromLL(
+      loc, smemObj, memDescTy, toLinearLayout(regTy), storeVals, loadedVals,
+      rewriter, targetInfo, llvmElemTy, localLoadOp);
 }
 
 static LogicalResult lowerPH1SwizzledSharedStoreFromTensor(
@@ -1951,6 +1962,97 @@ private:
   const mlir::triton::MUSA::TargetInfo &targetInfo;
 };
 
+struct RegLaneSwap {
+  LinearLayout ll;
+  unsigned swappedBits;
+};
+
+static std::optional<RegLaneSwap>
+deriveRegLaneSwapLL(const LinearLayout &srcLL) {
+  StringAttr kReg, kLane;
+  for (auto n : srcLL.getInDimNames()) {
+    if (n == "register")
+      kReg = n;
+    else if (n == "lane")
+      kLane = n;
+  }
+  if (!kReg || !kLane)
+    return std::nullopt;
+  int regBits = srcLL.getInDimSizeLog2(kReg);
+  int laneBits = srcLL.getInDimSizeLog2(kLane);
+  if (regBits < 1 || laneBits < 1)
+    return std::nullopt;
+
+  auto reg0 = srcLL.getBasis(kReg, 0);
+  auto lane0 = srcLL.getBasis(kLane, 0);
+  if (reg0.size() < 2 || lane0.size() < 2)
+    return std::nullopt;
+  if (reg0[0] != 0 || lane0[0] != 0 || reg0[1] == 0 || lane0[1] == 0)
+    return std::nullopt;
+  int rBit0 = __builtin_ctz(static_cast<unsigned>(reg0[1]));
+  int lBit0 = __builtin_ctz(static_cast<unsigned>(lane0[1]));
+  int k = std::max(rBit0, lBit0);
+  if (k < 1 || k > regBits || k > laneBits)
+    return std::nullopt;
+  if (std::min(rBit0, lBit0) != 0)
+    return std::nullopt;
+
+  for (int b = 0; b < k; ++b) {
+    auto rb = srcLL.getBasis(kReg, b);
+    auto lb = srcLL.getBasis(kLane, b);
+    if (rb.size() < 2 || lb.size() < 2)
+      return std::nullopt;
+    if (rb[0] != 0 || lb[0] != 0 || rb[1] == 0 || lb[1] == 0)
+      return std::nullopt;
+    int rBit = __builtin_ctz(static_cast<unsigned>(rb[1]));
+    int lBit = __builtin_ctz(static_cast<unsigned>(lb[1]));
+    bool symmetric =
+        (rBit == b && lBit == b + k) || (rBit == b + k && lBit == b);
+    if (!symmetric)
+      return std::nullopt;
+    if ((rb[1] & (rb[1] - 1)) != 0 || (lb[1] & (lb[1] - 1)) != 0)
+      return std::nullopt;
+  }
+
+  auto bases = srcLL.getBases();
+  for (int b = 0; b < k; ++b)
+    std::swap(bases[kReg][b], bases[kLane][b]);
+  LinearLayout dst(std::move(bases), srcLL.getOutDims(),
+                   /*requireSurjective=*/false);
+  return RegLaneSwap{std::move(dst), static_cast<unsigned>(k)};
+}
+
+static SmallVector<Value>
+swapRegLaneLowBits(Location loc, ConversionPatternRewriter &rewriter,
+                   const MUSA::TargetInfo &targetInfo, ArrayRef<Value> inVals,
+                   unsigned k) {
+  SmallVector<Value> cur(inVals.begin(), inVals.end());
+  if (k == 0 || cur.empty())
+    return cur;
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value laneId = getLaneId(rewriter, loc);
+  for (unsigned bitIdx = 0; bitIdx < k; ++bitIdx) {
+    unsigned mask = 1u << bitIdx;
+    Value cond = b.icmp_ne(
+        b.and_(laneId, b.i32_val(static_cast<int32_t>(mask))), b.i32_val(0));
+    SmallVector<Value> next = cur;
+    for (unsigned r0 = 0; r0 < cur.size(); ++r0) {
+      if (r0 & mask)
+        continue;
+      unsigned r1 = r0 | mask;
+      if (r1 >= cur.size())
+        continue;
+      Value send = b.select(cond, cur[r0], cur[r1]);
+      Value recv = targetInfo.shuffleXor(rewriter, loc, send,
+                                         static_cast<uint32_t>(mask));
+      next[r0] = b.select(cond, recv, cur[r0]);
+      next[r1] = b.select(cond, cur[r1], recv);
+    }
+    cur = std::move(next);
+  }
+  return cur;
+}
+
 struct PH1SwizzledLocalStoreOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalStoreOp> {
   PH1SwizzledLocalStoreOpConversion(
@@ -1964,14 +2066,47 @@ struct PH1SwizzledLocalStoreOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     auto memDescTy = dyn_cast<MemDescType>(op.getDst().getType());
     auto regTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
-    if (!memDescTy || !regTy ||
-        !requiresAbsoluteSwizzledSharedAccess(memDescTy))
+    if (!memDescTy || !regTy)
       return failure();
+    if (!requiresAbsoluteSwizzledSharedAccess(memDescTy)) {
+      if (op->hasAttr("musa_tle.r2s_copy") &&
+          op->hasAttr("musa_tle.r2s_permute_n"))
+        return op.emitError(
+            "musa_tle.r2s_permute_n requires SQMMA reg-lane swap layout");
+      return failure();
+    }
 
     Type llvmElemTy =
         getTypeConverter()->convertType(memDescTy.getElementType());
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
         op.getLoc(), adaptor.getDst(), llvmElemTy, rewriter);
+
+    if (op->hasAttr("musa_tle.r2s_copy")) {
+      const bool permuteN = op->hasAttr("musa_tle.r2s_permute_n");
+      auto llAccess = getPH1LinearLayoutAccess(memDescTy, smemObj);
+      if (succeeded(llAccess)) {
+        auto srcLL = toLinearLayout(regTy);
+        if (auto swap = deriveRegLaneSwapLL(srcLL)) {
+          auto storeVals =
+              ::mlir::unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
+          if (!permuteN)
+            storeVals = swapRegLaneLowBits(op.getLoc(), rewriter, targetInfo,
+                                           storeVals, swap->swappedBits);
+          SmallVector<Value> loaded;
+          if (succeeded(lowerPH1SwizzledViaLinearLayoutFromLL(
+                  op.getLoc(), smemObj, memDescTy, swap->ll, storeVals, loaded,
+                  rewriter, targetInfo, llvmElemTy,
+                  /*localLoadOp=*/nullptr))) {
+            rewriter.eraseOp(op);
+            return success();
+          }
+        }
+      }
+      if (permuteN)
+        return op.emitError(
+            "musa_tle.r2s_permute_n requires SQMMA reg-lane swap layout");
+    }
+
     if (failed(lowerPH1SwizzledSharedStoreFromTensor(
             op.getLoc(), smemObj, memDescTy, regTy, adaptor.getSrc(),
             getTypeConverter(), rewriter, targetInfo, op.getOperation())))

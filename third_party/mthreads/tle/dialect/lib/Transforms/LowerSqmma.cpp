@@ -5,6 +5,7 @@
 #include "MUSATLE/Transforms/TransformAttrs.h"
 #include "TritonMUSACommon/MMAContractUtils.h"
 #include "TritonMUSACommon/MMAOperandUtils.h"
+#include "TritonMUSACommon/MemDescUtils.h"
 #include "TritonMUSACommon/SqmmaAttrUtils.h"
 #include "TritonMUSACommon/TMEUtils.h"
 #include "TritonMUSAGPUTransforms/Passes.h"
@@ -13,6 +14,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
+#include "tle/dialect/include/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -187,6 +189,8 @@ static ttg::LocalAllocOp findRootAlloc(Value value) {
       value = reshape.getSrc();
     else if (auto trans = dyn_cast_or_null<ttg::MemDescTransOp>(def))
       value = trans.getSrc();
+    else if (auto alias = dyn_cast_or_null<tle::MemDescAliasOp>(def))
+      value = alias.getSrc();
     else
       break;
   }
@@ -251,18 +255,66 @@ inferTransposeSourceType(ttg::MemDescTransOp trans, ttg::MemDescType targetTy) {
                                sourceTy.getMutableMemory(), sourceAllocShape);
 }
 
-static LogicalResult updateOperandLayout(
-    musa_tle::SqmmaOp op, unsigned operandIdx,
-    ttg::MUSASqmmaEncodingAttr mmaEnc,
-    DenseMap<Operation *, ttg::MemDescType> &physicalRootTypes) {
+struct SqmmaOperandPlan {
+  ttg::LocalAllocOp root;
+  ttg::MemDescType desiredTy;
+  ttg::MemDescType landingTy;
+  Value resolvedOperand;
+  int64_t explicitAlignment = 0;
+  bool explicitByteAlloc = false;
+  bool staged = false;
+  bool reuseExclusive = false;
+  bool aliasOperand = false;
+};
+
+static LogicalResult planOperand(musa_tle::SqmmaOp op, unsigned operandIdx,
+                                 ttg::MUSASqmmaEncodingAttr mmaEnc,
+                                 SqmmaOperandPlan &result) {
   Value operand = operandIdx == 0 ? op.getA() : op.getB();
+  Value resolved = operand;
+  {
+    llvm::SmallPtrSet<void *, 16> visited;
+    while (resolved && visited.insert(resolved.getAsOpaquePointer()).second) {
+      auto blockArg = dyn_cast<BlockArgument>(resolved);
+      if (!blockArg)
+        break;
+      auto partitions = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
+          blockArg.getOwner()->getParentOp());
+      if (!partitions)
+        break;
+      auto captures = partitions.getExplicitCaptures();
+      unsigned index = blockArg.getArgNumber();
+      if (index >= captures.size())
+        break;
+      resolved = captures[index];
+    }
+  }
+  operand = resolved;
   auto operandTy = cast<ttg::MemDescType>(operand.getType());
   int64_t elemBytes =
       std::max<int64_t>(1, (operandTy.getElementTypeBitWidth() + 7) / 8);
   ttg::LocalAllocOp root = findRootAlloc(operand);
   if (!root)
     return op.emitOpError("requires SQMMA operands rooted at ttg.local_alloc");
-  if (!root->hasAttr(kAutoSharedLayoutAttr)) {
+
+  bool hasReuseExclusive = root->hasAttr("musa_tle.reuse_exclusive");
+  for (Operation *def = operand.getDefiningOp(); def && !hasReuseExclusive;) {
+    if (def->hasAttr("musa_tle.reuse_exclusive")) {
+      hasReuseExclusive = true;
+      root->setAttr("musa_tle.reuse_exclusive", UnitAttr::get(op.getContext()));
+      break;
+    }
+    Value src;
+    if (auto alias = dyn_cast<tle::MemDescAliasOp>(def))
+      src = alias.getSrc();
+    else if (auto idx = dyn_cast<ttg::MemDescIndexOp>(def))
+      src = idx.getSrc();
+    def = src ? src.getDefiningOp() : nullptr;
+  }
+
+  bool aliased = operand.getDefiningOp<tle::MemDescAliasOp>() != nullptr;
+
+  if (!root->hasAttr(kAutoSharedLayoutAttr) && !aliased && !hasReuseExclusive) {
     // An explicit shared layout is a physical contract. Support only a direct
     // byte matrix allocation or its transpose; other views need independent
     // origin and bounds proofs before native descriptors may consume them.
@@ -286,19 +338,193 @@ static LogicalResult updateOperandLayout(
           "explicit SQMMA operand requires a representable PH1 matrix "
           "shared-memory layout");
 
-    // Preserve the caller's byte image and align the allocation for its
-    // swizzle, rather than replacing it with this consumer's preferred layout.
     int64_t line = musa::getSwizzleLineBytes(swizzle->swizzleLine);
     int64_t gran =
         musa::getSwizzleGranularityBytes(swizzle->swizzleGranularity);
     int64_t stride = musa::getSwizzleStrideBytes(swizzle->swizzleStride);
     int64_t alignment = gran > 0 ? line * (stride / gran) : line;
-    OpBuilder builder(op);
-    if (alignment > root.getAlignmentOrDefault())
-      root->setAttr("alignment", builder.getI32IntegerAttr(alignment));
+    result = SqmmaOperandPlan{root,
+                              operandTy,
+                              operandTy,
+                              operand,
+                              alignment,
+                              /*explicitByteAlloc=*/true,
+                              /*staged=*/false,
+                              /*reuseExclusive=*/false,
+                              /*aliasOperand=*/false};
+    return success();
+  }
 
-    // Attach the contract to the actual view, not every other consumer of
-    // the backing allocation. Reject incompatible reuse of that same view.
+  SmallVector<int64_t> physicalShape = musa::getMemDescPhysicalShape(operandTy);
+  auto order = musa::getSharedOrder(operandTy.getEncoding(), physicalShape);
+  auto cga = ttg::getCGALayout(operandTy.getEncoding());
+
+  auto shared = mmaEnc.composeSharedLayoutForOperand(
+      cga, operandIdx, physicalShape, order,
+      /*kWidth=*/0, operandTy.getElementTypeBitWidth(),
+      /*needTrans=*/false);
+
+  auto desiredTy = ttg::MemDescType::get(
+      operandTy.getShape(), operandTy.getElementType(), shared,
+      operandTy.getMemorySpace(), operandTy.getMutableMemory(),
+      operandTy.getAllocShape());
+
+  ttg::MemDescType landingTy = desiredTy;
+  if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>()) {
+    auto sourceTy = inferTransposeSourceType(trans, desiredTy);
+    if (failed(sourceTy))
+      return op.emitOpError(
+                 "failed to infer the physical SQMMA landing type through "
+                 "ttg.memdesc_trans for operand ")
+             << operandIdx;
+    landingTy = *sourceTy;
+  }
+
+  result = SqmmaOperandPlan{root, desiredTy, landingTy, operand};
+  result.reuseExclusive = hasReuseExclusive;
+
+  if (root->hasAttr("musa_tle.reuse_exclusive") &&
+      !isa_and_nonnull<ttg::MemDescTransOp>(operand.getDefiningOp())) {
+    result.aliasOperand = true;
+    result.desiredTy = operandTy;
+    result.landingTy = operandTy;
+    result.staged = false;
+    return success();
+  }
+  if (aliased) {
+    auto swizzled =
+        dyn_cast<ttg::SwizzledSharedEncodingAttr>(operandTy.getEncoding());
+    auto swizzle = musa::resolveTMESwizzleConfigFromMatrixView(
+        operandTy, physicalShape, order);
+    if (!swizzled || failed(swizzle) ||
+        swizzle->swizzleGranularity == musa::TMESwizzleGranularity::SG_NONE ||
+        failed(musa::getPH1TMELeadingDimGrouping(physicalShape, order,
+                                                 elemBytes))) {
+      return op.emitOpError(
+          "aliased SQMMA shared operands require an explicit compatible "
+          "swizzled_shared_layout");
+    }
+    result.aliasOperand = true;
+    result.desiredTy = operandTy;
+    result.landingTy = operandTy;
+    result.staged = false;
+  }
+  return success();
+}
+
+struct StagedKey {
+  Region *scope;
+  Operation *root;
+  unsigned operandIdx;
+  ttg::MemDescType desiredTy;
+  bool operator==(const StagedKey &other) const {
+    return scope == other.scope && root == other.root &&
+           operandIdx == other.operandIdx && desiredTy == other.desiredTy;
+  }
+};
+using StagedBuffers = SmallVector<std::pair<StagedKey, Value>>;
+
+static Region *scopeRegionFor(Operation *op) {
+  Operation *cur = op;
+  while (Operation *parent = cur->getParentOp()) {
+    if (isa<tt::FuncOp, ttg::WarpSpecializePartitionsOp>(parent))
+      return cur->getParentRegion();
+    cur = parent;
+  }
+  return op->getParentRegion();
+}
+
+static LogicalResult stageOperand(musa_tle::SqmmaOp op, unsigned operandIdx,
+                                  SqmmaOperandPlan plan,
+                                  StagedBuffers &staged) {
+  Value operand = operandIdx == 0 ? op.getA() : op.getB();
+  auto operandTy = cast<ttg::MemDescType>(operand.getType());
+  int64_t elemBytes =
+      std::max<int64_t>(1, (operandTy.getElementTypeBitWidth() + 7) / 8);
+  auto trans = operand.getDefiningOp<ttg::MemDescTransOp>();
+  Value src = trans ? trans.getSrc() : operand;
+  auto srcTy = cast<ttg::MemDescType>(src.getType());
+
+  ModuleOp module = op->getParentOfType<ModuleOp>();
+  unsigned numWarps = ttg::maybeLookupNumWarps(op).value_or(4);
+  auto threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(module);
+  auto numCTAs = ttg::TritonGPUDialect::getNumCTAs(module);
+  auto distEnc = ttg::getDefaultBlockedEncoding(
+      module.getContext(), srcTy.getShape(), numWarps, threadsPerWarp, numCTAs);
+  auto distTy =
+      RankedTensorType::get(srcTy.getShape(), srcTy.getElementType(), distEnc);
+  auto freshTy = ttg::MemDescType::get(
+      srcTy.getShape(), plan.landingTy.getElementType(),
+      plan.landingTy.getEncoding(), srcTy.getMemorySpace(),
+      /*mutableMemory=*/true, srcTy.getShape());
+
+  bool rowMajor = inferLayout(plan.desiredTy) == musa::SQMMALayout::row;
+  Operation *anchor = trans ? trans.getOperation() : op.getOperation();
+
+  Region *scope = scopeRegionFor(op);
+  StagedKey key{scope, plan.root.getOperation(), operandIdx, plan.desiredTy};
+  Value fresh;
+  for (const auto &[existing, buffer] : staged) {
+    if (!(existing == key))
+      continue;
+    Operation *def = buffer.getDefiningOp();
+    if (def->getBlock() == anchor->getBlock() && def->isBeforeInBlock(anchor)) {
+      fresh = buffer;
+      break;
+    }
+  }
+
+  OpBuilder builder(anchor);
+  if (!fresh) {
+    fresh = ttg::LocalAllocOp::create(builder, op.getLoc(), freshTy);
+    musa::setSqmmaAttrs(fresh.getDefiningOp(), operandIdx, elemBytes, rowMajor);
+    staged.push_back({key, fresh});
+  }
+  Value loaded = ttg::LocalLoadOp::create(builder, op.getLoc(), distTy, src);
+  ttg::LocalStoreOp::create(builder, op.getLoc(), loaded, fresh);
+
+  if (trans) {
+    if (trans.getResult().hasOneUse()) {
+      trans->setOperand(0, fresh);
+      operand.setType(plan.desiredTy);
+      musa::setSqmmaAttrs(trans.getOperation(), operandIdx, elemBytes,
+                          rowMajor);
+    } else {
+      auto view = ttg::MemDescTransOp::create(
+          builder, op.getLoc(), plan.desiredTy, fresh, trans.getOrder());
+      musa::setSqmmaAttrs(view.getOperation(), operandIdx, elemBytes, rowMajor);
+      op.setOperand(operandIdx, view.getResult());
+    }
+  } else {
+    op.setOperand(operandIdx, fresh);
+  }
+  return success();
+}
+
+static LogicalResult
+updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
+                    const SqmmaOperandPlan &plan,
+                    DenseMap<Operation *, ttg::MemDescType> &physicalRootTypes,
+                    StagedBuffers &staged) {
+  if (plan.staged)
+    return stageOperand(op, operandIdx, plan, staged);
+  if (plan.aliasOperand)
+    return success();
+
+  Value operand = plan.resolvedOperand
+                      ? plan.resolvedOperand
+                      : (operandIdx == 0 ? op.getA() : op.getB());
+  auto operandTy = cast<ttg::MemDescType>(operand.getType());
+  int64_t elemBytes =
+      std::max<int64_t>(1, (operandTy.getElementTypeBitWidth() + 7) / 8);
+  ttg::LocalAllocOp root = plan.root;
+
+  if (plan.explicitByteAlloc) {
+    OpBuilder builder(op);
+    if (plan.explicitAlignment > root.getAlignmentOrDefault())
+      root->setAttr("alignment",
+                    builder.getI32IntegerAttr(plan.explicitAlignment));
+
     Operation *view = operand.getDefiningOp();
     bool rowMajor = inferLayout(operandTy) == musa::SQMMALayout::row;
     if (auto oldIdx = musa::getSqmmaOpIdx(view)) {
@@ -312,37 +538,19 @@ static LogicalResult updateOperandLayout(
     return success();
   }
 
-  SmallVector<int64_t> physicalShape = musa::getMemDescPhysicalShape(operandTy);
-  auto order = musa::getSharedOrder(operandTy.getEncoding(), physicalShape);
-  auto cga = ttg::getCGALayout(operandTy.getEncoding());
-  // Use the current SQMMA attribute API directly.  A DotOperandEncodingAttr
-  // describes a register operand and is intentionally rejected for TLE
-  // SQMMA, whose operands must remain shared-memory memdescs.
-  auto shared = mmaEnc.composeSharedLayoutForOperand(
-      cga, operandIdx, physicalShape, order,
-      /*kWidth=*/0, operandTy.getElementTypeBitWidth(),
-      /*needTrans=*/false);
+  if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
+    if (auto oldIdx = musa::getSqmmaOpIdx(trans.getOperation()))
+      if (*oldIdx != static_cast<int64_t>(operandIdx)) {
+        SqmmaOperandPlan stagedPlan = plan;
+        stagedPlan.staged = true;
+        return stageOperand(op, operandIdx, stagedPlan, staged);
+      }
 
-  auto desiredTy = ttg::MemDescType::get(
-      operandTy.getShape(), operandTy.getElementType(), shared,
-      operandTy.getMemorySpace(), operandTy.getMutableMemory(),
-      operandTy.getAllocShape());
-
-  // trans_a/trans_b are represented by a descriptor-only memdesc_trans view.
-  // Select the SQMMA layout for the final logical view, then propagate that
-  // layout backwards so TME still writes a single physical landing buffer.
+  ttg::MemDescType desiredTy = plan.desiredTy;
+  ttg::MemDescType landingTy = plan.landingTy;
   Value landing = operand;
-  ttg::MemDescType landingTy = desiredTy;
-  if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>()) {
-    auto sourceTy = inferTransposeSourceType(trans, desiredTy);
-    if (failed(sourceTy))
-      return op.emitOpError(
-                 "failed to infer the physical SQMMA landing type through "
-                 "ttg.memdesc_trans for operand ")
-             << operandIdx;
+  if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
     landing = trans.getSrc();
-    landingTy = *sourceTy;
-  }
 
   SmallVector<int64_t> landingPhysicalShape =
       musa::getMemDescPhysicalShape(landingTy);
@@ -372,14 +580,10 @@ static LogicalResult updateOperandLayout(
                             rootTy.getMutableMemory(), rootTy.getAllocShape());
   auto [rootIt, inserted] =
       physicalRootTypes.try_emplace(root.getOperation(), newRootTy);
-  // Require identical root types, not merely equivalent address mappings.
   if (!inserted && rootIt->second != newRootTy)
     return op.emitOpError(
         "SQMMA consumers require incompatible physical shared layouts");
-  // A rank-preserving operand slice (for example B[64, 256] viewed as two
-  // B[64, 128] tiles) must not shrink the stage returned by memdesc_index.
-  // Build that stage from the root allocation and reserve landingTy for the
-  // final view only.
+
   ttg::MemDescType stageTy = landingTy;
   if (rootTy.getRank() == landingTy.getRank() + 1) {
     SmallVector<int64_t> stageShape(rootTy.getShape().drop_front());
@@ -397,6 +601,16 @@ static LogicalResult updateOperandLayout(
   root.getResult().setType(newRootTy);
   landing.setType(landingTy);
   operand.setType(desiredTy);
+  if (auto baOperand = dyn_cast<BlockArgument>(operand)) {
+    if (auto partitions = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
+            baOperand.getOwner()->getParentOp())) {
+      auto captures = partitions.getExplicitCaptures();
+      unsigned index = baOperand.getArgNumber();
+      if (index < captures.size())
+        if (isa<ttg::MemDescType>(captures[index].getType()))
+          captures[index].setType(desiredTy);
+    }
+  }
 
   SmallVector<Value, 4> rootAliases{root.getResult()};
 
@@ -414,14 +628,9 @@ static LogicalResult updateOperandLayout(
     musa::setSqmmaAttrs(target, operandIdx, elemBytes, rowMajor);
     return success();
   };
-  // The final view owns the logical operand contract. A staged allocation can
-  // serve both K^T and V when their physical shared layouts are identical.
-  // Propagating that view's row/column contract to the root would reject this
-  // valid reuse even though no data needs to move.
   if (failed(checkAndSet(operand.getDefiningOp())))
     return failure();
 
-  // Keep stage views and warp-specialize explicit captures type-consistent.
   bool changed = true;
   while (changed) {
     changed = false;
@@ -436,13 +645,12 @@ static LogicalResult updateOperandLayout(
         changed = true;
       }
     });
-    // A captured stage view changes when its root layout is inferred. Every
-    // partition argument must follow it, including workers that do not use it.
     root->getParentOfType<tt::FuncOp>().walk(
         [&](ttg::WarpSpecializePartitionsOp partitions) {
           for (auto [index, capture] :
                llvm::enumerate(partitions.getExplicitCaptures())) {
-            if (findRootAlloc(capture) != root)
+            if (findRootAlloc(capture) != root && capture != operand &&
+                capture != landing)
               continue;
             for (Region &partition : partitions.getPartitionRegions()) {
               auto argument = partition.getArgument(index);
@@ -1023,13 +1231,51 @@ struct TritonMUSAGPUTLELowerSqmmaPass
       encodings[dot] = mmaEnc;
     }
 
+    struct PlannedOperand {
+      musa_tle::SqmmaOp dot;
+      unsigned operandIdx;
+      SqmmaOperandPlan plan;
+    };
+    SmallVector<PlannedOperand> planned;
+    planned.reserve(dots.size() * 2);
+    for (musa_tle::SqmmaOp dot : dots) {
+      for (unsigned operandIdx : {0u, 1u}) {
+        SqmmaOperandPlan plan;
+        if (failed(planOperand(dot, operandIdx, encodings[dot], plan)))
+          return signalPassFailure();
+        planned.push_back({dot, operandIdx, plan});
+      }
+    }
+    struct ClaimedLanding {
+      Attribute encoding;
+      bool reuseExclusive;
+    };
+    DenseMap<Operation *, ClaimedLanding> claimedLanding;
+    for (auto &entry : planned) {
+      if (entry.plan.explicitByteAlloc || entry.plan.aliasOperand)
+        continue;
+      if (entry.plan.root.getSrc() ||
+          entry.plan.root->hasAttr("musa_tle.initialized_alloc"))
+        continue;
+      Operation *rootOp = entry.plan.root.getOperation();
+      auto [it, inserted] = claimedLanding.try_emplace(
+          rootOp, ClaimedLanding{entry.plan.landingTy.getEncoding(),
+                                 entry.plan.reuseExclusive});
+      if (!inserted &&
+          it->second.encoding != entry.plan.landingTy.getEncoding()) {
+        bool exclusive = it->second.reuseExclusive || entry.plan.reuseExclusive;
+        it->second.reuseExclusive = exclusive;
+        if (!exclusive)
+          entry.plan.staged = true;
+      }
+    }
+
     // Infer all physical layouts before replacing any TLE SQMMA op.
     DenseMap<Operation *, ttg::MemDescType> physicalRootTypes;
-    for (musa_tle::SqmmaOp dot : dots) {
-      if (failed(
-              updateOperandLayout(dot, 0, encodings[dot], physicalRootTypes)) ||
-          failed(
-              updateOperandLayout(dot, 1, encodings[dot], physicalRootTypes)))
+    StagedBuffers staged;
+    for (auto &entry : planned) {
+      if (failed(updateOperandLayout(entry.dot, entry.operandIdx, entry.plan,
+                                     physicalRootTypes, staged)))
         return signalPassFailure();
     }
 
@@ -1093,6 +1339,8 @@ struct TritonMUSAGPUTLELowerSqmmaPass
             static_cast<int32_t>(dot.getInputPrecision()), 0);
         nativeDot->setAttr(musa_tle::kMUSATLEExplicitSqmmaAttr,
                            builder.getUnitAttr());
+        if (dot.getInlineDesc())
+          nativeDot->setAttr("inlineDesc", builder.getBoolAttr(true));
         nativeAccumulators[dot.getD()] = nativeDot.getD();
         for (OpOperand &use :
              llvm::make_early_inc_range(dot.getD().getUses())) {
@@ -1173,6 +1421,16 @@ struct TritonMUSAGPUTLELowerSqmmaPass
 
     for (musa_tle::SqmmaOp dot : llvm::reverse(dots))
       dot.erase();
+
+    module.walk([&](ttg::WarpSpecializePartitionsOp parts) {
+      for (auto [index, capture] :
+           llvm::enumerate(parts.getExplicitCaptures())) {
+        if (!isa<ttg::MemDescType>(capture.getType()))
+          continue;
+        for (Region &partition : parts.getPartitionRegions())
+          partition.getArgument(index).setType(capture.getType());
+      }
+    });
   }
 };
 

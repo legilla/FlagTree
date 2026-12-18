@@ -189,8 +189,14 @@ def validate_common_ir_pointer_copy(src, dst, shape):
         raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
 
 
+def r2s_copy(value, buffer, _semantic, permute_n: bool = False):
+    """Store a register-resident tensor into a shared-memory buffer tile."""
+    memdesc = get_memdesc(buffer, _semantic)
+    _semantic.builder.create_r2s_copy(value.handle, memdesc, bool(permute_n))
+
+
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
-         mask=None, other=None, is_async=False):
+         mask=None, other=None, is_async=False, group: int = -1, rank_relax: bool = False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
@@ -220,6 +226,10 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
         copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
         if cache_policy is not None:
             copy_kwargs["cachePolicy"] = cache_policy
+        if group != -1:
+            copy_kwargs["groupId"] = int(group)
+        if rank_relax:
+            copy_kwargs["rankRelax"] = True
         if completion_barrier is None:
             _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, **copy_kwargs)
         else:

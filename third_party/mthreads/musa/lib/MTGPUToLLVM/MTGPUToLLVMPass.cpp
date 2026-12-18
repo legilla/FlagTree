@@ -12,6 +12,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include "../TritonMUSAGPUToLLVM/DotOpToLLVM/DotOpToLLVM.h"
 
@@ -27,6 +28,59 @@ namespace mtgpu {
 
 namespace {
 
+static Value memDescRoot(Value v) {
+  llvm::SmallPtrSet<void *, 16> visited;
+  while (v && visited.insert(v.getAsOpaquePointer()).second) {
+    if (auto idx = v.getDefiningOp<triton::gpu::MemDescIndexOp>()) {
+      v = idx.getSrc();
+    } else if (auto trans = v.getDefiningOp<triton::gpu::MemDescTransOp>()) {
+      v = trans.getSrc();
+    } else if (auto reshape =
+                   v.getDefiningOp<triton::gpu::MemDescReshapeOp>()) {
+      v = reshape.getSrc();
+    } else if (auto subslice =
+                   v.getDefiningOp<triton::gpu::MemDescSubsliceOp>()) {
+      v = subslice.getSrc();
+    } else if (Operation *def = v.getDefiningOp();
+               def && def->getName().getStringRef() == "tle.memdesc_alias" &&
+               def->getNumOperands() >= 1) {
+      v = def->getOperand(0);
+    } else if (auto arg = dyn_cast<BlockArgument>(v)) {
+      auto partitions =
+          dyn_cast_or_null<triton::gpu::WarpSpecializePartitionsOp>(
+              arg.getOwner()->getParentOp());
+      if (!partitions)
+        break;
+      auto captures = partitions.getExplicitCaptures();
+      unsigned index = arg.getArgNumber();
+      if (index >= captures.size())
+        break;
+      v = captures[index];
+    } else {
+      break;
+    }
+  }
+  return v;
+}
+
+static bool sqmmaOperandNeedsBarrier(Operation *sqmmaOp, Value operand) {
+  Value root = memDescRoot(operand);
+  auto alloc = root.getDefiningOp<triton::gpu::LocalAllocOp>();
+  if (!alloc)
+    return true;
+  Operation *scope = sqmmaOp->getParentOfType<FunctionOpInterface>();
+  if (!scope)
+    scope = alloc->getParentOfType<FunctionOpInterface>();
+  if (!scope)
+    return true;
+  bool written = false;
+  scope->walk([&](triton::gpu::LocalStoreOp st) {
+    if (memDescRoot(st.getDst()) == root)
+      written = true;
+  });
+  return written;
+}
+
 struct SqmmaOpConversion
     : public ConvertOpToLLVMPattern<triton::mtgpu::SqmmaOp> {
   using ConvertOpToLLVMPattern<triton::mtgpu::SqmmaOp>::ConvertOpToLLVMPattern;
@@ -34,6 +88,11 @@ struct SqmmaOpConversion
   LogicalResult
   matchAndRewrite(triton::mtgpu::SqmmaOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (sqmmaOperandNeedsBarrier(op, op.getA()) ||
+        sqmmaOperandNeedsBarrier(op, op.getB())) {
+      LLVM::createLLVMIntrinsicCallOp(
+          rewriter, op.getLoc(), "llvm.musa.syncthreads.lm", TypeRange{}, {});
+    }
     Value threadId = getThreadId(rewriter, op.getLoc());
     if (failed(mlir::triton::MUSA::convertSQMMADot(
             op, adaptor, this->getTypeConverter(), rewriter, threadId))) {

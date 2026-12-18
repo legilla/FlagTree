@@ -321,6 +321,9 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::LocalStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op->hasAttr("musa_tle.r2s_copy") &&
+        op->hasAttr("musa_tle.r2s_permute_n"))
+      return failure();
     auto loc = op.getLoc();
     auto *ctx = op.getContext();
     Value regVal = op.getSrc();

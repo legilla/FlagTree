@@ -681,6 +681,20 @@ void AsyncTMECopyGlobalToLocalOp::getEffects(
                        ttg::SharedMemory::get());
 }
 
+LogicalResult AsyncTMEPrefetchOp::verify() {
+  return verifyTMECopyShapeContract(getOperation(), getCoord(),
+                                    getBlockShape());
+}
+
+void AsyncTMEPrefetchOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  auto &desc = getOperation()->getOpOperand(0);
+  // Claim a global write so MLIR does not DCE this prefetch op.
+  effects.emplace_back(MemoryEffects::Write::get(), &desc,
+                       ::mlir::triton::GlobalMemory::get());
+}
+
 void AsyncTMECopyLocalToGlobalOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {

@@ -579,6 +579,22 @@ LogicalResult SqmmaWaitOp::verify() {
   return success();
 }
 
+LogicalResult R2SCopyOp::verify() {
+  auto srcTy = dyn_cast<RankedTensorType>(getSrc().getType());
+  if (!srcTy)
+    return emitOpError("expects a ranked tensor source");
+  auto dstTy = dyn_cast<ttg::MemDescType>(getDst().getType());
+  if (!dstTy)
+    return emitOpError("expects a shared-memory memdesc destination");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("source and destination shapes must match, got ")
+           << srcTy.getShape() << " and " << dstTy.getShape();
+  if (srcTy.getElementType() != dstTy.getElementType())
+    return emitOpError("source and destination element types must match, got ")
+           << srcTy.getElementType() << " and " << dstTy.getElementType();
+  return success();
+}
+
 } // namespace mlir::triton::musa_tle
 
 #endif // __TLE__

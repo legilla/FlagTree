@@ -1722,6 +1722,10 @@ void init_triton_ir(py::module &&m) {
                throw pybind11::index_error("program_id must be in [0,3]");
              return self.create<GetNumProgramsOp>(axis);
            })
+      .def("create_warp_id",
+           [](TritonOpBuilder &self) -> Value {
+             return self.create<ttg::WarpIdOp>(/*omitUniformHint=*/true);
+           })
       .def("create_dot",
            [](TritonOpBuilder &self, mlir::Value &a, mlir::Value &b,
               mlir::Value &c, InputPrecision inputPrecision,

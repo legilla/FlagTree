@@ -817,6 +817,12 @@ def _llc_extra_options(metadata: Dict[str, object], options: "MUSAOptions", capa
         opts = [opt for opt in opts if opt != "-misched=mtgpu-max-ilp"]
     if capability == 22:
         opts.append("-mtgpu-alloc-shared-memory-from-zero=1")
+    if options.disable_mtgpu_licm:
+        if not options.reduce_bst:
+            raise RuntimeError("disable_mtgpu_licm=True requires reduce_bst=True to avoid a known "
+                               "silent miscompile under -mtgpu-licm=0.")
+        if uses_sqmma:
+            opts.append("-mtgpu-licm=0")
     if options.llc_options:
         # Explicit scheduler and MTGPU optimization-level switches replace the
         # backend defaults. Several bundled llc versions reject conflicting
@@ -887,6 +893,8 @@ class MUSAOptions:
     enable_backend_opt: bool = False
     disable_max_ilp_scheduler: bool = False
     disable_sqmma_m_split_preference: bool = False
+    disable_mtgpu_licm: bool = False
+    reduce_bst: bool = False
     enable_fp8_burst2: bool = False
     fp8_downcast_burst4: bool = False
     exp2_vector_width: int = 1
@@ -1099,6 +1107,12 @@ class MUSABackend(BaseBackend):
             raise ValueError("fp8_downcast_burst4 currently requires MP31")
         if type(opts.get("lower_dead_tied_register_fences", False)) is not bool:
             raise ValueError("lower_dead_tied_register_fences must be a bool")
+        for name in ("reduce_bst", "disable_mtgpu_licm"):
+            if type(opts.get(name, False)) is not bool:
+                raise ValueError(f"{name} must be a bool")
+        if opts.get("disable_mtgpu_licm", False) and not opts.get("reduce_bst", False):
+            raise ValueError("disable_mtgpu_licm=True requires reduce_bst=True to avoid a known "
+                             "-mtgpu-licm=0 miscompile")
         for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
             if type(opts.get(name, False)) is not bool:
                 raise ValueError(f"{name} must be a bool")
@@ -1254,6 +1268,12 @@ class MUSABackend(BaseBackend):
             if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
                 tle_mod.passes.add_params_for_distribution(pm)
 
+        # musa_tle.r2s_copy carries a distributed register tensor without a
+        # result, so expand it before convert-triton-to-tritongpu while keeping
+        # the pre-lowering op visible in the recorded TTIR artifact.
+        if hasattr(mthreads.passes.ttgpuir, "add_tle_lower_r2s_copy"):
+            mthreads.passes.ttgpuir.add_tle_lower_r2s_copy(pm)
+
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emu_tf32)
@@ -1358,6 +1378,7 @@ class MUSABackend(BaseBackend):
         src.set_attr("musa.fp32_vector_width", ir.builder(src.context).get_int32_attr(options.fp32_vector_width))
         src.set_attr("musa.local_max_vector_width",
                      ir.builder(src.context).get_int32_attr(options.local_max_vector_width))
+        src.set_attr("musa.reduce_bst", ir.builder(src.context).get_int32_attr(int(options.reduce_bst)))
         mod = src
         total_num_warps = src.get_int_attr("ttg.total-num-warps")
         launch_num_warps = total_num_warps if total_num_warps is not None else options.num_warps

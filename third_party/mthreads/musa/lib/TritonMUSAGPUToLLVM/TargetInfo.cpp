@@ -325,6 +325,18 @@ llvm::StringRef TargetInfo::getTMELoadIntrinsicName(unsigned rank) const {
   return traits->loadIntrinsicNames[rank - 1];
 }
 
+llvm::StringRef TargetInfo::getTMEPrefetchIntrinsicName(unsigned rank) const {
+  if (rank < 1 || rank > 5)
+    return {};
+  auto arch = musa::getMusaArchFromCapability(computeCapability);
+  if (!arch)
+    return {};
+  const auto *traits = musa::getMusaTMEArchTraits(*arch);
+  if (!traits || traits->prefetchIntrinsicNames.size() < 5)
+    return {};
+  return traits->prefetchIntrinsicNames[rank - 1];
+}
+
 void TargetInfo::appendTMELoadPolicyOperands(
     RewriterBase &rewriter, Location loc, Value cachePolicy,
     Value innerPersistence, Value outerPersistence,

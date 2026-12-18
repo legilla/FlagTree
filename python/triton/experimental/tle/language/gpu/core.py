@@ -454,7 +454,8 @@ def alloc(
     scope: tle.scope = tle.smem,
     init_value: Optional[tl.tensor] = None,
     alias: Optional[tle.buffered_tensor] = None,
-    alias_offset_bytes: int = 0,
+    alias_offset_bytes: tl.constexpr = 0,
+    reuse_exclusive: tl.constexpr = False,
     nv_mma_shared_layout=True,
     alignment_bytes: Optional[int] = None,
     _semantic: TLESemantic | None = None,
@@ -519,6 +520,9 @@ def alloc(
 
     alias = tl._unwrap_if_constexpr(alias)
     alias_offset_bytes = tl._unwrap_if_constexpr(alias_offset_bytes)
+    reuse_exclusive = tl._unwrap_if_constexpr(reuse_exclusive)
+    if not isinstance(reuse_exclusive, bool):
+        raise ValueError("reuse_exclusive must be a compile-time bool")
     alignment_bytes = tl._unwrap_if_constexpr(alignment_bytes)
     if alignment_bytes is not None:
         if (isinstance(alignment_bytes, bool) or not isinstance(alignment_bytes, int) or alignment_bytes <= 0
@@ -701,6 +705,8 @@ def alloc(
                 buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if reuse_exclusive and mthreads_common.enabled():
+                buffer.handle.set_attr("musa_tle.reuse_exclusive", _semantic.builder.get_unit_attr())
             if init_value is not None and mthreads_common.enabled():
                 buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
             return buffer
@@ -711,7 +717,15 @@ def alloc(
                 # Under CommonIR the source buffer handle is a tile.buf, but
                 # tle.memdesc_alias consumes a MemDesc: unwrap it first.
                 alias_handle = tle_semantic.get_memdesc(alias, _semantic, storage_view_backends=("cuda", "musa"))
-                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
+                if mthreads_common.enabled() and hasattr(_semantic.builder, "mark_reuse_exclusive"):
+                    tensor_handle = _semantic.builder.create_memdesc_alias(
+                        alias_ty,
+                        alias_handle,
+                        alias_offset_bytes,
+                        bool(reuse_exclusive),
+                    )
+                else:
+                    tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
             else:
                 if init_value is None:
                     tensor_handle = _semantic.builder.create_local_alloc(storage_shape, elem_type, layout_handle)
@@ -745,6 +759,8 @@ def alloc(
                 tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
+            if mthreads_common.enabled() and alias is None and reuse_exclusive:
+                _semantic.builder.mark_reuse_exclusive(tensor_handle)
             if logical_candidate:
                 _semantic.builder.mark_logical_alloc_candidate(tensor_handle, unwrapped_shape, logical_non_power_axis)
         else:
@@ -771,6 +787,26 @@ def alloc(
 
     except Exception as e:
         raise RuntimeError(f"Memory allocation failed: {str(e)}") from e
+
+
+@tl.builtin
+def prefetch(src, offsets, block_shape=None, _semantic: TLESemantic | None = None) -> None:
+    """Prefetch a tensor-descriptor tile into L2 (no smem write, no barrier)."""
+    if not mthreads_common.enabled():
+        raise RuntimeError("prefetch is only supported on the mthreads backend")
+    if block_shape is None:
+        block_shape = src.block_shape
+    mthreads_copy.tmaprefetch(src, offsets, block_shape, _semantic)
+
+
+@tl.builtin
+def warp_id(_semantic: TLESemantic | None = None):
+    """Return the current warp's ID as an ``int32`` scalar."""
+    if _semantic is None:
+        raise ValueError("warp_id requires a Triton code generator")
+    if not hasattr(_semantic.builder, "create_warp_id"):
+        raise RuntimeError("warp_id requires a Triton build with warp_id support")
+    return _semantic.tensor(_semantic.builder.create_warp_id(), tl.int32)
 
 
 def _unwrap_barrier_constexpr(value):
@@ -1182,6 +1218,7 @@ def wgmma(
     out_dtype=tl.float32,
     trans_a: tl.constexpr = False,
     trans_b: tl.constexpr = False,
+    inline_desc: tl.constexpr = False,
     _semantic: TLESemantic | None = None,
 ) -> tl.tensor:
     """
@@ -1209,7 +1246,10 @@ def wgmma(
     """
     trans_a = _require_wgmma_bool(trans_a, "trans_a")
     trans_b = _require_wgmma_bool(trans_b, "trans_b")
+    inline_desc = _require_wgmma_bool(inline_desc, "inline_desc")
     mthreads_enabled = mthreads_common.enabled()
+    if inline_desc and not mthreads_enabled:
+        raise ValueError("wgmma inline_desc option is only supported on the mthreads backend")
 
     if mthreads_enabled:
         a, b = mthreads_wgmma.prepare_operands(a, b, acc, trans_a, trans_b, _semantic)
@@ -1284,14 +1324,25 @@ def wgmma(
     a_handle = tle_semantic.get_memdesc(a,
                                         _semantic) if isinstance(a, tle.buffered_tensor) and not trans_a else a.handle
     b_handle = b.handle if trans_b else tle_semantic.get_memdesc(b, _semantic)
-    result = builder.create_tle_wgmma(
-        a_handle,
-        b_handle,
-        acc_handle,
-        input_precision,
-        max_num_imprecise_acc,
-        True,
-    )
+    if inline_desc:
+        result = builder.create_tle_wgmma(
+            a_handle,
+            b_handle,
+            acc_handle,
+            input_precision,
+            max_num_imprecise_acc,
+            True,
+            bool(inline_desc),
+        )
+    else:
+        result = builder.create_tle_wgmma(
+            a_handle,
+            b_handle,
+            acc_handle,
+            input_precision,
+            max_num_imprecise_acc,
+            True,
+        )
     return tensor(result, ret_ty)
 
 
@@ -1331,6 +1382,8 @@ def copy(
     other=None,
     is_async: bool = False,
     eviction_policy: str = "",
+    group: int = -1,
+    rank_relax: bool = False,
     _semantic: TLESemantic | None = None,
 ) -> None:
     """
@@ -1709,6 +1762,13 @@ def copy(
     if other is not None and mask is None:
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
+    rank_relax_val = bool(tl._unwrap_if_constexpr(rank_relax))
+    group_val = int(tl._unwrap_if_constexpr(group))
+    if rank_relax_val and not mthreads_enabled:
+        raise ValueError("rank_relax=True is only supported on mthreads TMA copy")
+    if group_val != -1 and not mthreads_enabled:
+        raise ValueError("group= is only supported on the mthreads backend")
+
     if tle_semantic.COMMON_IR_ENABLED:
         from triton._flagtree_backend import FLAGTREE_BACKEND
 
@@ -1741,7 +1801,8 @@ def copy(
                 mthreads_copy.validate_normal_copy(src, dst, shape, direction)
             else:
                 buffer = dst if src is descriptor else src
-                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
+                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets,
+                                                                 rank_relax=rank_relax_val)
         if descriptor is not None:
             if offsets is None:
                 raise ValueError("TMA copy requires offsets")
@@ -1771,6 +1832,8 @@ def copy(
             completion_barrier=barrier_slot,
             eviction_policy=eviction_policy,
             cache_policy=cache_policy,
+            group=group_val,
+            rank_relax=rank_relax_val,
         )
     if is_normcopy:
         if barrier is not None:
@@ -1786,8 +1849,18 @@ def copy(
             if direction != CopyDirection.GM_TO_LOCAL:
                 raise ValueError("TMA copy barrier is only supported for global-to-shared TMA copy")
             barrier_slot = _tma_completion_barrier_slot(barrier, _semantic)
-        return mthreads_copy.tmacopy(src, dst, direction, shape, offsets, barrier_slot, cache_policy=cache_policy,
-                                     _semantic=_semantic)
+        return mthreads_copy.tmacopy(
+            src,
+            dst,
+            direction,
+            shape,
+            offsets,
+            barrier_slot,
+            cache_policy=cache_policy,
+            group=group_val,
+            rank_relax=rank_relax_val,
+            _semantic=_semantic,
+        )
     else:
         return tmacopy(src, dst, direction, shape, offsets, barrier, _semantic)
 
@@ -2025,3 +2098,41 @@ def local_ptr(
         )
 
     return result_tensor
+
+
+@tl.builtin
+def fast_exp2(x, _semantic=None):
+    """Approximate base-2 exponential lowered to MUSA burst-4 hardware ``exp2.f.bst4``."""
+    if not mthreads_common.enabled():
+        raise RuntimeError("fast_exp2 is only supported on the mthreads backend")
+    x = _semantic.to_tensor(x)
+    if x.type.scalar.name not in ("fp32", "fp64"):
+        raise ValueError(f"Expected dtype ['fp32', 'fp64'] but got {x.type.scalar.name}")
+    res = tl.tensor(_semantic.builder.create_exp2(x.handle), x.type)
+    if x.type.scalar.name == "fp32":
+        res.handle.set_attr("musa.approx_exp2", _semantic.builder.get_unit_attr())
+    return res
+
+
+@tl.builtin
+def r2s_copy(
+    value,
+    buffer: tle.buffered_tensor,
+    permute_n: bool = False,
+    _semantic: TLESemantic | None = None,
+) -> None:
+    """Copy a register-resident tensor into a shared-memory buffer tile."""
+    if not hasattr(_semantic.builder, "create_r2s_copy"):
+        raise RuntimeError("r2s_copy requires a Triton build with r2s_copy support")
+    if not isinstance(buffer, tle.buffered_tensor):
+        raise ValueError(f"Buffer parameter must be tle.gpu.buffered_tensor, but got {type(buffer)}")
+    if not isinstance(value, tensor):
+        value = _semantic.to_tensor(value)
+    if not value.type.is_block():
+        raise ValueError("r2s_copy value must be a block tensor")
+    dst_shape = tuple(int(d) for d in buffer.shape)
+    if tuple(value.shape) != dst_shape:
+        raise ValueError(f"r2s_copy value shape {tuple(value.shape)} must equal the destination tile "
+                         f"shape {dst_shape}; pass a slot view such as `buffer.slot(i)` for pipelined buffers")
+    permute_n_val = bool(tl._unwrap_if_constexpr(permute_n))
+    tle_semantic.r2s_copy(value, buffer, _semantic, permute_n=permute_n_val)

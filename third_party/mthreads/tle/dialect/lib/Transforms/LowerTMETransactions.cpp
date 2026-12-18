@@ -140,6 +140,50 @@ static bool haveEquivalentPredicates(Value lhs, Value rhs) {
          lhsConstant.getValue() == rhsConstant.getValue();
 }
 
+static void materializeDeclaredGroups(Block *block, IRRewriter &rewriter) {
+  llvm::DenseMap<int64_t, SmallVector<ttmg::AsyncTMECopyGlobalToLocalOp>>
+      groups;
+  for (Operation &operation : *block) {
+    auto copy = dyn_cast<ttmg::AsyncTMECopyGlobalToLocalOp>(&operation);
+    if (!copy)
+      continue;
+    if (copy->hasAttr(ttmg::kTLECompletionGroupAttr)) {
+      copy->removeAttr(ttmg::kTLEDeclaredGroupAttr);
+      copy->removeDiscardableAttr(ttmg::kTLEDeclaredGroupAttr);
+      continue;
+    }
+    IntegerAttr id =
+        copy->getAttrOfType<IntegerAttr>(ttmg::kTLEDeclaredGroupAttr);
+    if (!id)
+      if (auto dict = copy->getDiscardableAttrDictionary())
+        id = dyn_cast_or_null<IntegerAttr>(
+            dict.get(ttmg::kTLEDeclaredGroupAttr));
+    if (!id)
+      continue;
+    groups[id.getInt()].push_back(copy);
+    copy->removeAttr(ttmg::kTLEDeclaredGroupAttr);
+    copy->removeDiscardableAttr(ttmg::kTLEDeclaredGroupAttr);
+  }
+  for (auto &entry : groups) {
+    if (entry.second.size() < 2)
+      continue;
+    int64_t totalBytes = 0;
+    for (ttmg::AsyncTMECopyGlobalToLocalOp member : entry.second) {
+      auto bytes =
+          member->getAttrOfType<IntegerAttr>(ttmg::kTLEExpectBytesAttr);
+      totalBytes += bytes ? bytes.getInt() : 0;
+    }
+    int64_t memberIndex = 0;
+    for (ttmg::AsyncTMECopyGlobalToLocalOp member : entry.second) {
+      member->setAttr(
+          ttmg::kTLECompletionGroupAttr,
+          rewriter.getDenseI64ArrayAttr(
+              {entry.first, memberIndex++,
+               static_cast<int64_t>(entry.second.size()), totalBytes}));
+    }
+  }
+}
+
 class LowerTMETransactionsPass
     : public impl::TritonMUSAGPUTLELowerTMETransactionsBase<
           LowerTMETransactionsPass> {
@@ -155,6 +199,9 @@ class LowerTMETransactionsPass
           seenBlocks.insert(copy->getBlock()).second)
         blocks.push_back(copy->getBlock());
     });
+
+    for (Block *block : blocks)
+      materializeDeclaredGroups(block, rewriter);
 
     SmallVector<std::unique_ptr<CompletionGroupInstance>> groups;
     for (Block *block : blocks) {

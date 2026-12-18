@@ -105,7 +105,8 @@ def MUSA_SquadDotOp : MUSA_Op<"squad_dot", [
                    DefaultValuedAttr<SQMMA_AccumulationModeAttr,
                                      "::mlir::triton::musa::SQMMAAccumulationMode::hardware">:$accMode,
                    DefaultValuedAttr<I32Attr, "0">:$inputPrecision,
-                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc);
+                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
+                   DefaultValuedAttr<BoolAttr, "false">:$inlineDesc);
   let results = (outs TT_FpIntTensor:$d);
   let assemblyFormat =
       "$a `,` $b `,` $c (`,` $useC^)? attr-dict `:` type($a) `*` type($b) `->` type($d)";
@@ -213,6 +214,31 @@ def MUSA_WaitBarrierOp : MUSA_Op<"wait_barrier", [
   let arguments = (ins I32:$barId, I32:$phaseId);
   let assemblyFormat =
       "$barId `,` $phaseId attr-dict `:` type($barId)";
+  let hasVerifier = 1;
+}
+
+def MUSA_AsyncTMEPrefetchOp
+    : MUSA_Op<"async_tme_prefetch", [
+        DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
+      ]> {
+  let summary = "Prefetch a TME tile from global memory into L2.";
+  let description = [{
+    The prefetch-only form of the TME tile copy: takes the same tensor
+    descriptor and block coordinates as `musa.async_tme_copy_global_to_local`,
+    with no shared-memory destination and no barrier.
+  }];
+  let arguments = (ins
+    TME_DescType:$desc,
+    Variadic<I32>:$coord,
+    I1:$pred,
+    DenseI32ArrayAttr:$blockShape,
+    TME_CachePolicyAttr:$cachePolicy,
+    TME_PersistenceAttr:$innerPersistence,
+    TME_PersistenceAttr:$outerPersistence
+  );
+  let assemblyFormat = [{
+    $desc `[` $coord `]` `,` $pred attr-dict `:` qualified(type($desc))
+  }];
   let hasVerifier = 1;
 }
 

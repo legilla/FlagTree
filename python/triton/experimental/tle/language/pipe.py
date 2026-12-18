@@ -86,6 +86,7 @@ def pipe(
     name=None,
     readers=None,
     one_shot=False,
+    barriers=None,
     _semantic: TLESemantic | None = None,
     **fields,
 ) -> gpu_types.pipe_value:
@@ -184,6 +185,21 @@ def pipe(
             raise ValueError(
                 f"tle.pipe field {field_name!r} leading dimension must equal capacity {capacity}, got {field.shape[0]}")
 
+    # Only the EMPTY ring is shared; each pipe keeps its own full ring because
+    # that one encodes its own TMA completion.  Two pipes passing the same empty
+    # ring ping-pong over the same stages.
+    shared = tl._unwrap_if_constexpr(barriers)
+    if shared is not None:
+        if not isinstance(shared, gpu_types.barrier):
+            raise ValueError(f"tle.pipe barriers must be a tle.gpu.barrier, got {type(shared).__name__}")
+        if shared.num_barriers < capacity:
+            raise ValueError(
+                f"tle.pipe barriers must provide at least capacity={capacity} barriers, got {shared.num_barriers}")
+        if not name:
+            raise ValueError("tle.pipe barriers requires a pipe name to bind the shared ring")
+        if not hasattr(_semantic.builder, "create_pipe_shared_empty_barriers"):
+            raise ValueError("tle.pipe barriers is only supported on the mthreads backend")
+
     if musa_pipe:
         value_type = mthreads_pipe.pipe_value
     elif iluvatar_edge:
@@ -195,6 +211,8 @@ def pipe(
                                                     list(fields.keys()), list(reader_names or ()), one_shot)
     if not musa_pipe and not iluvatar_edge:
         value.identity = identity
+    if shared is not None:
+        _semantic.builder.create_pipe_shared_empty_barriers(shared.handle, name)
     return value
 
 

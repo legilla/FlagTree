@@ -1456,10 +1456,21 @@ class pipe_value(tl.base_value):
             phase = ((iter // self.capacity) % 2) != 0
             return _semantic.to_tensor(stage), _semantic.to_tensor(phase)
         iter = _semantic.to_tensor(iter)
-        stage = iter.__mod__(self.capacity, _semantic=_semantic)
-        phase = iter.__floordiv__(self.capacity, _semantic=_semantic)
-        phase = phase.__mod__(2, _semantic=_semantic)
-        phase = phase.__ne__(0, _semantic=_semantic)
+        cap = self.capacity
+        if cap > 0 and (cap & (cap - 1)) == 0:
+            shift = cap.bit_length() - 1
+            stage = iter.__and__(cap - 1, _semantic=_semantic)
+            if shift == 0:
+                phase = iter.__and__(1, _semantic=_semantic)
+            else:
+                phase = iter.__rshift__(shift, _semantic=_semantic)
+                phase = phase.__and__(1, _semantic=_semantic)
+            phase = phase.__ne__(0, _semantic=_semantic)
+        else:
+            stage = iter.__mod__(cap, _semantic=_semantic)
+            phase = iter.__floordiv__(cap, _semantic=_semantic)
+            phase = phase.__mod__(2, _semantic=_semantic)
+            phase = phase.__ne__(0, _semantic=_semantic)
         return _semantic.to_tensor(stage), _semantic.to_tensor(phase)
 
     @tl.builtin

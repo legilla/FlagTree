@@ -23,6 +23,7 @@
 #include <string>
 
 using namespace mlir;
+
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 
@@ -70,7 +71,16 @@ struct SqmmaDescriptorIntrinsicSpec {
   Value swizzleGranularity;
   Value swizzleStride;
   int32_t nativeBits = -1;
+  int32_t layoutBits = 0;
+  bool inlineDesc = false;
 };
+
+static inline int32_t sqmmaLeadingStrideEnum(int32_t bytes) {
+  if (bytes < 8 || bytes > 256 ||
+      !llvm::isPowerOf2_32(static_cast<uint32_t>(bytes)))
+    return -1;
+  return static_cast<int32_t>(llvm::Log2_32(static_cast<uint32_t>(bytes))) - 2;
+}
 
 struct SqmmaMatrixView {
   SmallVector<int64_t, 2> physicalShape;
@@ -247,15 +257,21 @@ buildSqmmaDescriptorIntrinsicSpec(Location loc, MemDescType memDescTy,
       nativeBits = (leadingCode << 18) | (1 << 21);
     }
   }
+  const int32_t lsEnum = sqmmaLeadingStrideEnum(groupedLeadingWidthBytes);
+  const int32_t sgEnum = static_cast<int32_t>(swizzle->swizzleGranularity);
+  if (lsEnum < 0 || sgEnum < 0 || sgEnum > 3)
+    return failure();
   return SqmmaDescriptorIntrinsicSpec{
       intrinsicName,
       loadType,
       scalarInputType,
       grouping->elemsPerGroupInLeadingDim,
       b.i32_val(static_cast<int32_t>(groupedLeadingWidthBytes)),
-      b.i32_val(static_cast<int32_t>(swizzle->swizzleGranularity)),
+      b.i32_val(sgEnum),
       b.i32_val(static_cast<int32_t>(swizzle->swizzleStride)),
       nativeBits,
+      /*layoutBits=*/(lsEnum << 18) | (sgEnum << 21),
+      /*inlineDesc=*/false,
   };
 }
 
@@ -303,6 +319,10 @@ public:
     auto elemPtrTy = ptr_ty(rewriter.getContext(), 3);
     Value elemBase = b.bitcast(base, elemPtrTy);
     Value elemPtr = b.gep(elemPtrTy, descriptorSpec.loadType, elemBase, offset);
+    if (descriptorSpec.inlineDesc) {
+      Value addr = b.and_(b.ptrtoint(i32_ty, elemPtr), b.i32_val(0x3FFFF));
+      return b.or_(addr, b.i32_val(descriptorSpec.layoutBits));
+    }
     Value descriptorInput = elemPtr;
     if (descriptorSpec.scalarInputType)
       descriptorInput = LLVM::LoadOp::create(
@@ -536,6 +556,14 @@ static bool getDotIsAsync(triton::musa::SquadDotOp op) {
   return op.getIsAsync();
 }
 static bool getDotIsAsync(triton::mtgpu::SqmmaOp op) { return op.getIsAsync(); }
+
+static bool getDotInlineDesc(triton::DotOp op) { return false; }
+static bool getDotInlineDesc(triton::musa::SquadDotOp op) {
+  return op.getInlineDesc();
+}
+static bool getDotInlineDesc(triton::mtgpu::SqmmaOp op) {
+  return op.getInlineDesc();
+}
 
 static triton::musa::SQMMAEltType getDotEltTypeA(triton::DotOp op) {
   bool allowTF32 = getDotInputPrecision(op) == InputPrecision::TF32;
@@ -848,12 +876,14 @@ LogicalResult convertSQMMADotImpl(DotLikeOp op, DotLikeAdaptor adaptor,
   if (failed(aDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand A");
+  aDescSpec->inlineDesc = getDotInlineDesc(op);
   auto bDescSpec = buildSqmmaDescriptorIntrinsicSpec(
       loc, bMemTy, bMatrixView->physicalShape, bMatrixView->order, eltTypeB,
       'B', typeConverter, rewriter);
   if (failed(bDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand B");
+  bDescSpec->inlineDesc = getDotInlineDesc(op);
 
   SqmmaSmemLoader aLoader(aOperand->memDesc, aOperand->affineBase, *aMatrixView,
                           squadM, squadsM, loaderTransA, instM, instK,

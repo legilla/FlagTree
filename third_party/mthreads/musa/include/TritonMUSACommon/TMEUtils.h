@@ -46,6 +46,8 @@ inline constexpr llvm::StringLiteral kTLEPipeDeferredArrivalAttr =
     "musa_tle.pipe_deferred_arrival";
 inline constexpr llvm::StringLiteral kTLEPipeReaderTMEStoreAttr =
     "musa_tle.pipe_reader_tme_store";
+inline constexpr llvm::StringLiteral kTLEDeclaredGroupAttr =
+    "musa_tle.group_id";
 #endif // __TLE__
 
 inline constexpr int32_t kTMEDescSizeBytes = 64;
@@ -955,11 +957,50 @@ struct TLETMECopySegment {
   unsigned leadingAxis = 0;
 };
 
+inline bool hasCompatibleTMERankRelaxShape(ArrayRef<int64_t> lhs,
+                                           ArrayRef<int64_t> rhs) {
+  if (lhs.empty() || rhs.empty() || lhs.back() != rhs.back())
+    return false;
+  auto checkedProduct = [](ArrayRef<int64_t> shape) -> std::optional<int64_t> {
+    int64_t total = 1;
+    for (int64_t dim : shape) {
+      if (dim <= 0 || total > std::numeric_limits<int64_t>::max() / dim)
+        return std::nullopt;
+      total *= dim;
+    }
+    return total;
+  };
+  auto lhsElems = checkedProduct(lhs);
+  auto rhsElems = checkedProduct(rhs);
+  return lhsElems && rhsElems && *lhsElems == *rhsElems;
+}
+
 inline FailureOr<SmallVector<TLETMECopySegment>>
-getTLETMECopySegments(ttg::MemDescType type, ArrayRef<int32_t> blockShape) {
+getTLETMECopySegments(ttg::MemDescType type, ArrayRef<int32_t> blockShape,
+                      bool allowFlatten = false) {
   SmallVector<int64_t> shape(blockShape.begin(), blockShape.end());
   if (!type || shape.size() < type.getRank())
     return failure();
+  if (allowFlatten && shape.size() != type.getRank()) {
+    if (!hasCompatibleTMERankRelaxShape(shape, type.getShape()))
+      return failure();
+    if (!type.getAllocShape().empty() &&
+        type.getAllocShape().take_back(type.getRank()) != type.getShape())
+      return failure();
+    if (type.getRank() == 2) {
+      auto elemBytes = inferElemBytesFromMemDescType(type);
+      auto order = ttg::getOrder(type);
+      auto carrier = resolveCanonicalPH1TMESharedCarrierConfig(type);
+      if (!elemBytes || *elemBytes <= 0 || order.size() != 2 || failed(carrier))
+        return failure();
+      auto grouping =
+          getPH1TMELeadingDimGrouping(type.getShape(), order, *elemBytes);
+      if (failed(grouping) || grouping->numGroups != 1)
+        return failure();
+    }
+    TLETMECopySegment whole{shape, SmallVector<int64_t>(shape.size(), 0), 0};
+    return SmallVector<TLETMECopySegment>{whole};
+  }
   unsigned leadingUnitDims = shape.size() - type.getRank();
   if (!llvm::all_of(ArrayRef<int64_t>(shape).take_front(leadingUnitDims),
                     [](int64_t dim) { return dim == 1; }) ||
