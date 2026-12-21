@@ -402,6 +402,39 @@ struct PipeIdentity {
   SmallVector<Value> fieldRoots;
 };
 
+static bool tracesThroughMemDescAlias(Value value) {
+  Value current = canonicalizePipeField(value);
+  while (true) {
+    if (auto index = current.getDefiningOp<ttg::MemDescIndexOp>()) {
+      current = canonicalizePipeField(index.getSrc());
+      continue;
+    }
+    if (auto subslice = current.getDefiningOp<ttg::MemDescSubsliceOp>()) {
+      current = canonicalizePipeField(subslice.getSrc());
+      continue;
+    }
+    if (current.getDefiningOp<tle::MemDescAliasOp>())
+      return true;
+    if (auto trans = current.getDefiningOp<ttg::MemDescTransOp>()) {
+      current = canonicalizePipeField(trans.getSrc());
+      continue;
+    }
+    if (auto reshape = current.getDefiningOp<ttg::MemDescReshapeOp>()) {
+      current = canonicalizePipeField(reshape.getSrc());
+      continue;
+    }
+    if (auto reinterpret = current.getDefiningOp<ttg::MemDescReinterpretOp>()) {
+      current = canonicalizePipeField(reinterpret.getSrc());
+      continue;
+    }
+    if (auto wgmmaView = current.getDefiningOp<tle::MemDescWGMMAViewOp>()) {
+      current = canonicalizePipeField(wgmmaView.getSrc());
+      continue;
+    }
+    return false;
+  }
+}
+
 static PipeIdentity getPipeIdentity(Operation *op) {
   PipeIdentity identity;
   if (auto func = op->getParentOfType<tt::FuncOp>())
@@ -446,11 +479,14 @@ static LogicalResult verifyCommonContract(Operation *op) {
     for (unsigned previous = 0; previous < index; ++previous) {
       if (name == dyn_cast<StringAttr>(fieldNames[previous]))
         return op->emitOpError("requires unique payload field names");
-      if (root == getMemDescRoot(fields[previous]) &&
-          fields[index].getType() == fields[previous].getType())
-        return op->emitOpError(
-            "requires distinct payload field memdesc roots (a union needs "
-            "fields with differing memdesc types)");
+      if (root == getMemDescRoot(fields[previous])) {
+        bool hasAlias = tracesThroughMemDescAlias(fields[index]) ||
+                        tracesThroughMemDescAlias(fields[previous]);
+        if (!hasAlias || fields[index].getType() == fields[previous].getType())
+          return op->emitOpError(
+              "requires distinct payload field memdesc roots (a union needs "
+              "fields with differing memdesc types)");
+      }
     }
   }
   return success();

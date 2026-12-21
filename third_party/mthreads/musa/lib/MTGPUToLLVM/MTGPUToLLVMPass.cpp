@@ -67,15 +67,17 @@ static bool sqmmaOperandNeedsBarrier(Operation *sqmmaOp, Value operand) {
   Value root = memDescRoot(operand);
   auto alloc = root.getDefiningOp<triton::gpu::LocalAllocOp>();
   if (!alloc)
-    return true;
+    return false;
   Operation *scope = sqmmaOp->getParentOfType<FunctionOpInterface>();
   if (!scope)
     scope = alloc->getParentOfType<FunctionOpInterface>();
   if (!scope)
-    return true;
+    return false;
   bool written = false;
   scope->walk([&](triton::gpu::LocalStoreOp st) {
-    if (memDescRoot(st.getDst()) == root)
+    if (memDescRoot(st.getDst()) == root &&
+        (st->hasAttr("musa_tle.r2s_copy") ||
+         st->hasAttr("musa_tle.sqmma_staged")))
       written = true;
   });
   return written;

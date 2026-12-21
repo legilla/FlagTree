@@ -573,6 +573,13 @@ class LowerPipePass
     llvm::DenseSet<Operation *> loweredCopies;
     int64_t nextCompletionGroupId = 0;
     int64_t nextLocalStoreGroupId = 0;
+    const bool hadPipeOps = !analysis.getLifecycleOps().empty();
+    llvm::DenseSet<Value> pipeFieldRoots;
+    for (const std::unique_ptr<musa_tle::PipeState> &ownedState :
+         analysis.getPipes()) {
+      for (const musa_tle::PipeFieldState &field : ownedState->fields)
+        pipeFieldRoots.insert(field.memdescRoot);
+    }
 
     if (failed(materializePipeArtifacts(analysis, artifacts,
                                         nextLocalStoreGroupId)))
@@ -806,9 +813,22 @@ class LowerPipePass
             pipeArtifacts, analysis.lookupEndpoint(wait), wait);
         if (failed(waitGroups))
           return failure();
+        const bool hasSharedEmptyBarriers =
+            state->barrierPlan.empty &&
+            state->barrierPlan.empty->storageOwner ==
+                musa_tle::PipeBarrierStorageOwner::External;
+        const bool hasClaimedGroupedTME =
+            llvm::any_of(state->commitGroups, [&](const auto &group) {
+              return llvm::any_of(
+                  group->completionSources, [&](const auto &source) {
+                    return source.kind == musa_tle::PipeTransportKind::TME &&
+                           source.destinationField == state->fields.size();
+                  });
+            });
         for (musa_tle::BarrierWaitOp loweredWait : loweredWaits) {
-          loweredWait->setAttr("musa_tle.pipe_reader_wait",
-                               builder.getUnitAttr());
+          if (hasSharedEmptyBarriers || hasClaimedGroupedTME)
+            loweredWait->setAttr("musa_tle.pipe_reader_wait",
+                                 builder.getUnitAttr());
           setLocalStoreWaitGroups(loweredWait, builder, *waitGroups);
         }
         if (const musa_tle::PipeReaderDrainGroup *drain =
@@ -1044,6 +1064,13 @@ class LowerPipePass
 
     // Iteratively fold one verified same-block alloc->store->load copy at a
     // time so chained forwardable allocs never hold stale Value pointers.
+    if (!hadPipeOps)
+      return success();
+    auto hasOptInAttr = [](Operation *op) {
+      return op && (op->hasAttr("musa_tle.reuse_exclusive") ||
+                    op->hasAttr("musa_tle.r2s_copy") ||
+                    op->hasAttr("musa_tle.sqmma_staged"));
+    };
     bool forwarded = true;
     while (forwarded) {
       forwarded = false;
@@ -1076,6 +1103,10 @@ class LowerPipePass
         Value slot = load.getSrc();
         Value slotRoot = unwrapMemDescRoot(slot);
         if (!slotRoot || slotRoot == alloc.getResult())
+          return WalkResult::advance();
+        if (!hasOptInAttr(alloc) && !hasOptInAttr(store) &&
+            !hasOptInAttr(slotRoot.getDefiningOp()) &&
+            !pipeFieldRoots.contains(slotRoot))
           return WalkResult::advance();
 
         // Require load, store, and every user of alloc to reside in the same

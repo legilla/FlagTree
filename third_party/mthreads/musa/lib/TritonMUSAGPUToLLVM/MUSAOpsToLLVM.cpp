@@ -194,6 +194,7 @@ std::optional<int64_t> inferElemBytesFromMemDesc(Type type) {
   return static_cast<int64_t>((bitWidth + 7) / 8);
 }
 
+#ifdef __TLE__
 Value getUnmaskedIssueThreadId(Location loc,
                                ConversionPatternRewriter &rewriter) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -206,7 +207,6 @@ Value getUnmaskedIssueThreadId(Location loc,
   return tid;
 }
 
-#ifdef __TLE__
 Value buildTMEIssuePredicate(Value userPred, Location loc,
                              ConversionPatternRewriter &rewriter,
                              Operation *issueOp = nullptr) {
@@ -225,8 +225,11 @@ Value buildTMEIssuePredicate(Value userPred, Location loc,
     threadId = ::mlir::gpu::ThreadIdOp::create(rewriter, loc,
                                                ::mlir::gpu::Dimension::x);
     threadId = arith::IndexCastOp::create(rewriter, loc, i32_ty, threadId);
-  } else {
+  } else if (getWarpGroupStartThreadId(rewriter.getInsertionBlock())
+                 .has_value()) {
     threadId = getUnmaskedIssueThreadId(loc, rewriter);
+  } else {
+    threadId = getThreadId(rewriter, loc);
   }
   // The explicit MP31 collective issue mode keeps a TME transaction's
   // add-trans/copy/arrival region warp-uniform. Init-arrival is a separate
@@ -248,7 +251,7 @@ Value buildTMEIssuePredicate(Value userPred, Location loc,
 Value buildTMEIssuePredicate(Value userPred, Location loc,
                              ConversionPatternRewriter &rewriter) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value threadId = getUnmaskedIssueThreadId(loc, rewriter);
+  Value threadId = getThreadId(rewriter, loc);
   Value issuerPred = b.icmp_eq(threadId, b.i32_val(0));
   return b.and_(userPred, issuerPred);
 }

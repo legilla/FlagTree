@@ -84,15 +84,6 @@ static FailureOr<SmallVector<int32_t>> getWorkerStarts(ttg::WarpSpecializeOp ws,
   return starts;
 }
 
-static bool anyMarkedWarpSpecialize(ModuleOp module) {
-  bool found = false;
-  module.walk([&](ttg::WarpSpecializeOp candidate) {
-    if (candidate->hasAttr(kMUSATLEStaticWarpSpecializeAttr))
-      found = true;
-  });
-  return found;
-}
-
 } // namespace
 
 FailureOr<std::optional<PipeStaticPartitionInfo>>
@@ -139,10 +130,6 @@ resolvePipeStaticPartition(Operation *op) {
     return std::optional<PipeStaticPartitionInfo>(PipeStaticPartitionInfo{
         {}, nullptr, PipePartitionKind::CTA, std::nullopt, 0, 0, *warpCount});
   }
-
-  if (!anyMarkedWarpSpecialize(module))
-    owner->setAttr(kMUSATLEStaticWarpSpecializeAttr,
-                   UnitAttr::get(module.getContext()));
 
   if (failed(verifyMarkedWarpSpecialize(owner, module)))
     return failure();

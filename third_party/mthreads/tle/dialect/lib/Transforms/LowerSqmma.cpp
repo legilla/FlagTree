@@ -481,7 +481,9 @@ static LogicalResult stageOperand(musa_tle::SqmmaOp op, unsigned operandIdx,
     staged.push_back({key, fresh});
   }
   Value loaded = ttg::LocalLoadOp::create(builder, op.getLoc(), distTy, src);
-  ttg::LocalStoreOp::create(builder, op.getLoc(), loaded, fresh);
+  auto stagedStore =
+      ttg::LocalStoreOp::create(builder, op.getLoc(), loaded, fresh);
+  stagedStore->setAttr("musa_tle.sqmma_staged", builder.getUnitAttr());
 
   if (trans) {
     if (trans.getResult().hasOneUse()) {
@@ -505,7 +507,7 @@ static LogicalResult
 updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
                     const SqmmaOperandPlan &plan,
                     DenseMap<Operation *, ttg::MemDescType> &physicalRootTypes,
-                    StagedBuffers &staged) {
+                    StagedBuffers &staged, DenseSet<Value> &modifiedCaptures) {
   if (plan.staged)
     return stageOperand(op, operandIdx, plan, staged);
   if (plan.aliasOperand)
@@ -599,16 +601,21 @@ updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
                                     rootTy.getMutableMemory(), stageAllocShape);
   }
   root.getResult().setType(newRootTy);
+  modifiedCaptures.insert(root.getResult());
   landing.setType(landingTy);
+  modifiedCaptures.insert(landing);
   operand.setType(desiredTy);
+  modifiedCaptures.insert(operand);
   if (auto baOperand = dyn_cast<BlockArgument>(operand)) {
     if (auto partitions = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
             baOperand.getOwner()->getParentOp())) {
       auto captures = partitions.getExplicitCaptures();
       unsigned index = baOperand.getArgNumber();
       if (index < captures.size())
-        if (isa<ttg::MemDescType>(captures[index].getType()))
+        if (isa<ttg::MemDescType>(captures[index].getType())) {
           captures[index].setType(desiredTy);
+          modifiedCaptures.insert(captures[index]);
+        }
     }
   }
 
@@ -642,6 +649,7 @@ updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
         return;
       if (index.getResult().getType() != stageTy) {
         index.getResult().setType(stageTy);
+        modifiedCaptures.insert(index.getResult());
         changed = true;
       }
     });
@@ -656,6 +664,7 @@ updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
               auto argument = partition.getArgument(index);
               if (argument.getType() != capture.getType()) {
                 argument.setType(capture.getType());
+                modifiedCaptures.insert(argument);
                 changed = true;
               }
               if (llvm::is_contained(rootAliases, capture) &&
@@ -1273,9 +1282,11 @@ struct TritonMUSAGPUTLELowerSqmmaPass
     // Infer all physical layouts before replacing any TLE SQMMA op.
     DenseMap<Operation *, ttg::MemDescType> physicalRootTypes;
     StagedBuffers staged;
+    DenseSet<Value> modifiedCaptures;
     for (auto &entry : planned) {
       if (failed(updateOperandLayout(entry.dot, entry.operandIdx, entry.plan,
-                                     physicalRootTypes, staged)))
+                                     physicalRootTypes, staged,
+                                     modifiedCaptures)))
         return signalPassFailure();
     }
 
@@ -1422,15 +1433,18 @@ struct TritonMUSAGPUTLELowerSqmmaPass
     for (musa_tle::SqmmaOp dot : llvm::reverse(dots))
       dot.erase();
 
-    module.walk([&](ttg::WarpSpecializePartitionsOp parts) {
-      for (auto [index, capture] :
-           llvm::enumerate(parts.getExplicitCaptures())) {
-        if (!isa<ttg::MemDescType>(capture.getType()))
-          continue;
-        for (Region &partition : parts.getPartitionRegions())
-          partition.getArgument(index).setType(capture.getType());
-      }
-    });
+    if (!modifiedCaptures.empty()) {
+      module.walk([&](ttg::WarpSpecializePartitionsOp parts) {
+        for (auto [index, capture] :
+             llvm::enumerate(parts.getExplicitCaptures())) {
+          if (!isa<ttg::MemDescType>(capture.getType()) ||
+              !modifiedCaptures.contains(capture))
+            continue;
+          for (Region &partition : parts.getPartitionRegions())
+            partition.getArgument(index).setType(capture.getType());
+        }
+      });
+    }
   }
 };
 

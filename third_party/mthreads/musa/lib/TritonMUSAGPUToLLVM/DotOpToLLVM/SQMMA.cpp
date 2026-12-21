@@ -126,13 +126,11 @@ buildSqmmaMatrixView(MemDescType memDescTy, ArrayRef<int64_t> physicalShape) {
 }
 
 static FailureOr<SqmmaDescriptorIntrinsicSpec>
-buildSqmmaDescriptorIntrinsicSpec(Location loc, MemDescType memDescTy,
-                                  ArrayRef<int64_t> physicalShape,
-                                  ArrayRef<unsigned> order,
-                                  triton::musa::SQMMAEltType eltType,
-                                  char operandName,
-                                  const LLVMTypeConverter *typeConverter,
-                                  ConversionPatternRewriter &rewriter) {
+buildSqmmaDescriptorIntrinsicSpec(
+    Location loc, MemDescType memDescTy, ArrayRef<int64_t> physicalShape,
+    ArrayRef<unsigned> order, triton::musa::SQMMAEltType eltType,
+    char operandName, const LLVMTypeConverter *typeConverter,
+    ConversionPatternRewriter &rewriter, bool inlineDesc) {
   if (physicalShape.size() != 2 || order.size() < 2)
     return failure();
 
@@ -257,10 +255,14 @@ buildSqmmaDescriptorIntrinsicSpec(Location loc, MemDescType memDescTy,
       nativeBits = (leadingCode << 18) | (1 << 21);
     }
   }
-  const int32_t lsEnum = sqmmaLeadingStrideEnum(groupedLeadingWidthBytes);
   const int32_t sgEnum = static_cast<int32_t>(swizzle->swizzleGranularity);
-  if (lsEnum < 0 || sgEnum < 0 || sgEnum > 3)
-    return failure();
+  int32_t layoutBits = 0;
+  if (inlineDesc) {
+    const int32_t lsEnum = sqmmaLeadingStrideEnum(groupedLeadingWidthBytes);
+    if (lsEnum < 0 || sgEnum < 0 || sgEnum > 3)
+      return failure();
+    layoutBits = (lsEnum << 18) | (sgEnum << 21);
+  }
   return SqmmaDescriptorIntrinsicSpec{
       intrinsicName,
       loadType,
@@ -270,8 +272,8 @@ buildSqmmaDescriptorIntrinsicSpec(Location loc, MemDescType memDescTy,
       b.i32_val(sgEnum),
       b.i32_val(static_cast<int32_t>(swizzle->swizzleStride)),
       nativeBits,
-      /*layoutBits=*/(lsEnum << 18) | (sgEnum << 21),
-      /*inlineDesc=*/false,
+      layoutBits,
+      inlineDesc,
   };
 }
 
@@ -870,20 +872,19 @@ LogicalResult convertSQMMADotImpl(DotLikeOp op, DotLikeAdaptor adaptor,
     return op.emitError(
         "MUSA SQMMA failed to derive matrix view for operand B");
 
+  bool inlineDesc = getDotInlineDesc(op);
   auto aDescSpec = buildSqmmaDescriptorIntrinsicSpec(
       loc, aMemTy, aMatrixView->physicalShape, aMatrixView->order, eltTypeA,
-      'A', typeConverter, rewriter);
+      'A', typeConverter, rewriter, inlineDesc);
   if (failed(aDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand A");
-  aDescSpec->inlineDesc = getDotInlineDesc(op);
   auto bDescSpec = buildSqmmaDescriptorIntrinsicSpec(
       loc, bMemTy, bMatrixView->physicalShape, bMatrixView->order, eltTypeB,
-      'B', typeConverter, rewriter);
+      'B', typeConverter, rewriter, inlineDesc);
   if (failed(bDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand B");
-  bDescSpec->inlineDesc = getDotInlineDesc(op);
 
   SqmmaSmemLoader aLoader(aOperand->memDesc, aOperand->affineBase, *aMatrixView,
                           squadM, squadsM, loaderTransA, instM, instK,

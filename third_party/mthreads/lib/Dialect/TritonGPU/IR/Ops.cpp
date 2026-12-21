@@ -480,6 +480,8 @@ public:
     Operation *f = op.getSrc().getDefiningOp();
     if (!f || !isConvertTransportable(f))
       return failure();
+    if (!f->getAttrs().empty())
+      return failure();
     if (f->getNumResults() != 1 || f->getNumRegions() != 0 ||
         f->getNumSuccessors() != 0 || f->getNumOperands() == 0 ||
         f->hasTrait<mlir::OpTrait::AttrSizedOperandSegments>() ||
