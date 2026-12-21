@@ -126,6 +126,7 @@ def _compile_rescale_kernel():
             "LOAD_TMA": "constexpr",
         },
         {"iters": 2, "LOAD_TMA": False},
+        options={"canonicalize_convert_elemwise": True},
     )
 
 

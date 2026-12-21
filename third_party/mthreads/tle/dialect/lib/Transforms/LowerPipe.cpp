@@ -574,12 +574,6 @@ class LowerPipePass
     int64_t nextCompletionGroupId = 0;
     int64_t nextLocalStoreGroupId = 0;
     const bool hadPipeOps = !analysis.getLifecycleOps().empty();
-    llvm::DenseSet<Value> pipeFieldRoots;
-    for (const std::unique_ptr<musa_tle::PipeState> &ownedState :
-         analysis.getPipes()) {
-      for (const musa_tle::PipeFieldState &field : ownedState->fields)
-        pipeFieldRoots.insert(field.memdescRoot);
-    }
 
     if (failed(materializePipeArtifacts(analysis, artifacts,
                                         nextLocalStoreGroupId)))
@@ -1105,8 +1099,7 @@ class LowerPipePass
         if (!slotRoot || slotRoot == alloc.getResult())
           return WalkResult::advance();
         if (!hasOptInAttr(alloc) && !hasOptInAttr(store) &&
-            !hasOptInAttr(slotRoot.getDefiningOp()) &&
-            !pipeFieldRoots.contains(slotRoot))
+            !hasOptInAttr(slotRoot.getDefiningOp()))
           return WalkResult::advance();
 
         // Require load, store, and every user of alloc to reside in the same

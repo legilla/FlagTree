@@ -895,6 +895,7 @@ class MUSAOptions:
     disable_sqmma_m_split_preference: bool = False
     disable_mtgpu_licm: bool = False
     reduce_bst: bool = False
+    canonicalize_convert_elemwise: bool = False
     enable_fp8_burst2: bool = False
     fp8_downcast_burst4: bool = False
     exp2_vector_width: int = 1
@@ -1107,7 +1108,7 @@ class MUSABackend(BaseBackend):
             raise ValueError("fp8_downcast_burst4 currently requires MP31")
         if type(opts.get("lower_dead_tied_register_fences", False)) is not bool:
             raise ValueError("lower_dead_tied_register_fences must be a bool")
-        for name in ("reduce_bst", "disable_mtgpu_licm"):
+        for name in ("reduce_bst", "disable_mtgpu_licm", "canonicalize_convert_elemwise"):
             if type(opts.get(name, False)) is not bool:
                 raise ValueError(f"{name} must be a bool")
         if opts.get("disable_mtgpu_licm", False) and not opts.get("reduce_bst", False):
@@ -1251,6 +1252,11 @@ class MUSABackend(BaseBackend):
                 "musa_tle.disable_sqmma_m_split_preference",
                 ir.builder(mod.context).get_int32_attr(1),
             )
+        if opt.canonicalize_convert_elemwise:
+            mod.set_attr(
+                "musa.canonicalize_convert_elemwise",
+                ir.builder(mod.context).get_int32_attr(1),
+            )
 
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -1378,7 +1384,8 @@ class MUSABackend(BaseBackend):
         src.set_attr("musa.fp32_vector_width", ir.builder(src.context).get_int32_attr(options.fp32_vector_width))
         src.set_attr("musa.local_max_vector_width",
                      ir.builder(src.context).get_int32_attr(options.local_max_vector_width))
-        src.set_attr("musa.reduce_bst", ir.builder(src.context).get_int32_attr(int(options.reduce_bst)))
+        if options.reduce_bst:
+            src.set_attr("musa.reduce_bst", ir.builder(src.context).get_int32_attr(1))
         mod = src
         total_num_warps = src.get_int_attr("ttg.total-num-warps")
         launch_num_warps = total_num_warps if total_num_warps is not None else options.num_warps

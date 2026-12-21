@@ -1219,6 +1219,7 @@ def wgmma(
     trans_a: tl.constexpr = False,
     trans_b: tl.constexpr = False,
     inline_desc: tl.constexpr = False,
+    stage_operand: tl.constexpr = False,
     _semantic: TLESemantic | None = None,
 ) -> tl.tensor:
     """
@@ -1247,9 +1248,12 @@ def wgmma(
     trans_a = _require_wgmma_bool(trans_a, "trans_a")
     trans_b = _require_wgmma_bool(trans_b, "trans_b")
     inline_desc = _require_wgmma_bool(inline_desc, "inline_desc")
+    stage_operand = _require_wgmma_bool(stage_operand, "stage_operand")
     mthreads_enabled = mthreads_common.enabled()
     if inline_desc and not mthreads_enabled:
         raise ValueError("wgmma inline_desc option is only supported on the mthreads backend")
+    if stage_operand and not mthreads_enabled:
+        raise ValueError("wgmma stage_operand option is only supported on the mthreads backend")
 
     if mthreads_enabled:
         a, b = mthreads_wgmma.prepare_operands(a, b, acc, trans_a, trans_b, _semantic)
@@ -1324,7 +1328,12 @@ def wgmma(
     a_handle = tle_semantic.get_memdesc(a,
                                         _semantic) if isinstance(a, tle.buffered_tensor) and not trans_a else a.handle
     b_handle = b.handle if trans_b else tle_semantic.get_memdesc(b, _semantic)
-    if inline_desc:
+    if inline_desc or stage_operand:
+        kwargs = {}
+        if inline_desc:
+            kwargs["inlineDesc"] = bool(inline_desc)
+        if stage_operand:
+            kwargs["stageOperand"] = bool(stage_operand)
         result = builder.create_tle_wgmma(
             a_handle,
             b_handle,
@@ -1332,7 +1341,7 @@ def wgmma(
             input_precision,
             max_num_imprecise_acc,
             True,
-            bool(inline_desc),
+            **kwargs,
         )
     else:
         result = builder.create_tle_wgmma(

@@ -920,17 +920,19 @@ void init_triton_musa_tle_ir(py::module m) {
           "create_tle_wgmma",
           [](TritonOpBuilder &self, mlir::Value a, mlir::Value b, mlir::Value c,
              mlir::triton::InputPrecision inputPrecision,
-             int maxNumImpreciseAcc, bool isAsync,
-             bool inlineDesc) -> mlir::Value {
-            return self
-                .create<mlir::triton::musa_tle::SqmmaOp>(
-                    c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
-                    isAsync, inlineDesc)
-                .getD();
+             int maxNumImpreciseAcc, bool isAsync, bool inlineDesc,
+             bool stageOperand) -> mlir::Value {
+            auto op = self.create<mlir::triton::musa_tle::SqmmaOp>(
+                c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
+                isAsync, inlineDesc);
+            if (stageOperand)
+              op->setAttr("musa_tle.sqmma_stage_operand",
+                          self.getBuilder().getUnitAttr());
+            return op.getD();
           },
           py::arg("a"), py::arg("b"), py::arg("c"), py::arg("inputPrecision"),
           py::arg("maxNumImpreciseAcc"), py::arg("isAsync"),
-          py::arg("inlineDesc") = false)
+          py::arg("inlineDesc") = false, py::arg("stageOperand") = false)
       .def("create_tle_wgmma_wait",
            [](TritonOpBuilder &self, mlir::Value input,
               unsigned pendings) -> mlir::Value {

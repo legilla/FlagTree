@@ -542,7 +542,8 @@ updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
 
   if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
     if (auto oldIdx = musa::getSqmmaOpIdx(trans.getOperation()))
-      if (*oldIdx != static_cast<int64_t>(operandIdx)) {
+      if (*oldIdx != static_cast<int64_t>(operandIdx) &&
+          op->hasAttr("musa_tle.sqmma_stage_operand")) {
         SqmmaOperandPlan stagedPlan = plan;
         stagedPlan.staged = true;
         return stageOperand(op, operandIdx, stagedPlan, staged);
@@ -1274,7 +1275,7 @@ struct TritonMUSAGPUTLELowerSqmmaPass
           it->second.encoding != entry.plan.landingTy.getEncoding()) {
         bool exclusive = it->second.reuseExclusive || entry.plan.reuseExclusive;
         it->second.reuseExclusive = exclusive;
-        if (!exclusive)
+        if (!exclusive && entry.dot->hasAttr("musa_tle.sqmma_stage_operand"))
           entry.plan.staged = true;
       }
     }

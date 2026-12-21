@@ -1,3 +1,4 @@
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -474,6 +475,12 @@ public:
   matchAndRewrite(ConvertLayoutOp op,
                   PatternRewriter &rewriter) const override {
     if (!op->getAttrs().empty())
+      return failure();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto gateAttr = module ? module->getAttrOfType<IntegerAttr>(
+                                 "musa.canonicalize_convert_elemwise")
+                           : IntegerAttr();
+    if (!gateAttr || gateAttr.getInt() == 0)
       return failure();
     auto srcType = op.getSrc().getType();
     auto dstType = op.getType();
