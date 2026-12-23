@@ -28,8 +28,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.alloc",
     "gpu.copy",
     "gpu.prefetch",
-    "gpu.r2s_copy",
-    "gpu.fast_exp2",
     "gpu.warp_id",
     "gpu.to_tensor",
     "gpu.store_tensor",

@@ -455,7 +455,6 @@ def alloc(
     init_value: Optional[tl.tensor] = None,
     alias: Optional[tle.buffered_tensor] = None,
     alias_offset_bytes: tl.constexpr = 0,
-    reuse_exclusive: tl.constexpr = False,
     nv_mma_shared_layout=True,
     alignment_bytes: Optional[int] = None,
     _semantic: TLESemantic | None = None,
@@ -520,9 +519,6 @@ def alloc(
 
     alias = tl._unwrap_if_constexpr(alias)
     alias_offset_bytes = tl._unwrap_if_constexpr(alias_offset_bytes)
-    reuse_exclusive = tl._unwrap_if_constexpr(reuse_exclusive)
-    if not isinstance(reuse_exclusive, bool):
-        raise ValueError("reuse_exclusive must be a compile-time bool")
     alignment_bytes = tl._unwrap_if_constexpr(alignment_bytes)
     if alignment_bytes is not None:
         if (isinstance(alignment_bytes, bool) or not isinstance(alignment_bytes, int) or alignment_bytes <= 0
@@ -705,8 +701,6 @@ def alloc(
                 buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
-            if reuse_exclusive and mthreads_common.enabled():
-                buffer.handle.set_attr("musa_tle.reuse_exclusive", _semantic.builder.get_unit_attr())
             if init_value is not None and mthreads_common.enabled():
                 buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
             return buffer
@@ -717,15 +711,7 @@ def alloc(
                 # Under CommonIR the source buffer handle is a tile.buf, but
                 # tle.memdesc_alias consumes a MemDesc: unwrap it first.
                 alias_handle = tle_semantic.get_memdesc(alias, _semantic, storage_view_backends=("cuda", "musa"))
-                if mthreads_common.enabled() and hasattr(_semantic.builder, "mark_reuse_exclusive"):
-                    tensor_handle = _semantic.builder.create_memdesc_alias(
-                        alias_ty,
-                        alias_handle,
-                        alias_offset_bytes,
-                        bool(reuse_exclusive),
-                    )
-                else:
-                    tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
+                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
             else:
                 if init_value is None:
                     tensor_handle = _semantic.builder.create_local_alloc(storage_shape, elem_type, layout_handle)
@@ -759,8 +745,6 @@ def alloc(
                 tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
-            if mthreads_common.enabled() and alias is None and reuse_exclusive:
-                _semantic.builder.mark_reuse_exclusive(tensor_handle)
             if logical_candidate:
                 _semantic.builder.mark_logical_alloc_candidate(tensor_handle, unwrapped_shape, logical_non_power_axis)
         else:
@@ -1218,8 +1202,6 @@ def wgmma(
     out_dtype=tl.float32,
     trans_a: tl.constexpr = False,
     trans_b: tl.constexpr = False,
-    inline_desc: tl.constexpr = False,
-    stage_operand: tl.constexpr = False,
     _semantic: TLESemantic | None = None,
 ) -> tl.tensor:
     """
@@ -1247,13 +1229,12 @@ def wgmma(
     """
     trans_a = _require_wgmma_bool(trans_a, "trans_a")
     trans_b = _require_wgmma_bool(trans_b, "trans_b")
-    inline_desc = _require_wgmma_bool(inline_desc, "inline_desc")
-    stage_operand = _require_wgmma_bool(stage_operand, "stage_operand")
     mthreads_enabled = mthreads_common.enabled()
-    if inline_desc and not mthreads_enabled:
-        raise ValueError("wgmma inline_desc option is only supported on the mthreads backend")
-    if stage_operand and not mthreads_enabled:
-        raise ValueError("wgmma stage_operand option is only supported on the mthreads backend")
+    mthreads_wgmma_options = getattr(_semantic.builder, "options", None)
+    inline_desc = (mthreads_enabled
+                   and bool(getattr(mthreads_wgmma_options, "wgmma_inline_desc", False)))
+    stage_operand = (mthreads_enabled
+                     and bool(getattr(mthreads_wgmma_options, "wgmma_stage_operand", False)))
 
     if mthreads_enabled:
         a, b = mthreads_wgmma.prepare_operands(a, b, acc, trans_a, trans_b, _semantic)
@@ -1391,8 +1372,6 @@ def copy(
     other=None,
     is_async: bool = False,
     eviction_policy: str = "",
-    group: int = -1,
-    rank_relax: bool = False,
     _semantic: TLESemantic | None = None,
 ) -> None:
     """
@@ -1771,12 +1750,9 @@ def copy(
     if other is not None and mask is None:
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
-    rank_relax_val = bool(tl._unwrap_if_constexpr(rank_relax))
-    group_val = int(tl._unwrap_if_constexpr(group))
-    if rank_relax_val and not mthreads_enabled:
-        raise ValueError("rank_relax=True is only supported on mthreads TMA copy")
-    if group_val != -1 and not mthreads_enabled:
-        raise ValueError("group= is only supported on the mthreads backend")
+    mthreads_copy_options = getattr(_semantic.builder, "options", None)
+    rank_relax_val = (mthreads_enabled
+                      and bool(getattr(mthreads_copy_options, "tma_rank_relax", False)))
 
     if tle_semantic.COMMON_IR_ENABLED:
         from triton._flagtree_backend import FLAGTREE_BACKEND
@@ -1841,7 +1817,6 @@ def copy(
             completion_barrier=barrier_slot,
             eviction_policy=eviction_policy,
             cache_policy=cache_policy,
-            group=group_val,
             rank_relax=rank_relax_val,
         )
     if is_normcopy:
@@ -1866,7 +1841,6 @@ def copy(
             offsets,
             barrier_slot,
             cache_policy=cache_policy,
-            group=group_val,
             rank_relax=rank_relax_val,
             _semantic=_semantic,
         )
@@ -2107,41 +2081,3 @@ def local_ptr(
         )
 
     return result_tensor
-
-
-@tl.builtin
-def fast_exp2(x, _semantic=None):
-    """Approximate base-2 exponential lowered to MUSA burst-4 hardware ``exp2.f.bst4``."""
-    if not mthreads_common.enabled():
-        raise RuntimeError("fast_exp2 is only supported on the mthreads backend")
-    x = _semantic.to_tensor(x)
-    if x.type.scalar.name not in ("fp32", "fp64"):
-        raise ValueError(f"Expected dtype ['fp32', 'fp64'] but got {x.type.scalar.name}")
-    res = tl.tensor(_semantic.builder.create_exp2(x.handle), x.type)
-    if x.type.scalar.name == "fp32":
-        res.handle.set_attr("musa.approx_exp2", _semantic.builder.get_unit_attr())
-    return res
-
-
-@tl.builtin
-def r2s_copy(
-    value,
-    buffer: tle.buffered_tensor,
-    permute_n: bool = False,
-    _semantic: TLESemantic | None = None,
-) -> None:
-    """Copy a register-resident tensor into a shared-memory buffer tile."""
-    if not hasattr(_semantic.builder, "create_r2s_copy"):
-        raise RuntimeError("r2s_copy requires a Triton build with r2s_copy support")
-    if not isinstance(buffer, tle.buffered_tensor):
-        raise ValueError(f"Buffer parameter must be tle.gpu.buffered_tensor, but got {type(buffer)}")
-    if not isinstance(value, tensor):
-        value = _semantic.to_tensor(value)
-    if not value.type.is_block():
-        raise ValueError("r2s_copy value must be a block tensor")
-    dst_shape = tuple(int(d) for d in buffer.shape)
-    if tuple(value.shape) != dst_shape:
-        raise ValueError(f"r2s_copy value shape {tuple(value.shape)} must equal the destination tile "
-                         f"shape {dst_shape}; pass a slot view such as `buffer.slot(i)` for pipelined buffers")
-    permute_n_val = bool(tl._unwrap_if_constexpr(permute_n))
-    tle_semantic.r2s_copy(value, buffer, _semantic, permute_n=permute_n_val)

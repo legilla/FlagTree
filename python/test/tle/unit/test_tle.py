@@ -230,7 +230,7 @@ class TestCopyFrontend:
         parameters = inspect.signature(tle.gpu.copy).parameters
         assert list(parameters) == [
             "src", "dst", "shape", "offsets", "barrier", "mask", "cache_policy", "other", "is_async", "eviction_policy",
-            "group", "rank_relax", "_semantic"
+            "_semantic"
         ]
         assert parameters["cache_policy"].default is None
         assert parameters["other"].default is None

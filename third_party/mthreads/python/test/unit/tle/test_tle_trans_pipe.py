@@ -219,9 +219,9 @@ def _contested_consumer(
         # Plain role on the SAME B tile: conflicts with the claim above and is
         # therefore staged. Two sites of one contract -- exactly what the
         # shared staging buffer has to collapse into a single allocation.
-        acc2 = tle.gpu.wgmma(a2_wait.slot.a2, b_wait.slot.b, acc2, stage_operand=True)
+        acc2 = tle.gpu.wgmma(a2_wait.slot.a2, b_wait.slot.b, acc2)
         acc2 = tle.gpu.wgmma_wait(0, acc2)
-        acc2 = tle.gpu.wgmma(a2_wait.slot.a2, b_wait.slot.b, acc2, stage_operand=True)
+        acc2 = tle.gpu.wgmma(a2_wait.slot.a2, b_wait.slot.b, acc2)
         acc2 = tle.gpu.wgmma_wait(0, acc2)
         a1_reader.release(k_iter)
         a2_reader.release(k_iter)
@@ -348,6 +348,7 @@ def test_contested_pipe_wgmma_runtime():
         grid=(1, ),
         num_warps=4,
         num_stages=1,
+        wgmma_stage_operand=True,
     )
     assert compiled.metadata.shared <= 196608, compiled.metadata.shared
 
@@ -364,6 +365,7 @@ def test_contested_pipe_wgmma_runtime():
         BLOCK_K=block_k,
         num_warps=4,
         num_stages=1,
+        wgmma_stage_operand=True,
     )
     torch.musa.synchronize()
 

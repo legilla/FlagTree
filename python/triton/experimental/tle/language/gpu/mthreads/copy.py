@@ -133,7 +133,6 @@ def tmacopy(
     barrier=None,
     cache_policy=None,
     _semantic=None,
-    group=-1,
     rank_relax: bool = False,
 ) -> None:
     desc = src if direction.name == "GM_TO_LOCAL" else dst
@@ -143,8 +142,6 @@ def tmacopy(
     if not hasattr(_semantic.builder, "create_tma_copy"):
         raise RuntimeError("TLE TMA copy builder binding is not available")
     extra_kwargs = {}
-    if group >= 0:
-        extra_kwargs["groupId"] = int(group)
     if rank_relax:
         extra_kwargs["rankRelax"] = True
     if barrier is not None:

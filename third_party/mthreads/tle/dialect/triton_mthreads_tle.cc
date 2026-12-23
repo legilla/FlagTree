@@ -734,7 +734,7 @@ void init_triton_musa_tle_ir(py::module m) {
              std::vector<mlir::Value> indices, py::object completionBarrier,
              int32_t expectBytes,
              std::optional<std::pair<int32_t, int32_t>> cachePolicy,
-             int32_t groupId, bool rankRelax) -> void {
+             bool rankRelax) -> void {
             mlir::Value barrier;
             if (!completionBarrier.is_none())
               barrier = py::cast<mlir::Value>(completionBarrier);
@@ -750,10 +750,6 @@ void init_triton_musa_tle_ir(py::module m) {
                   musa::kTMEOuterPersistenceAttr,
                   self.getBuilder().getI32IntegerAttr(cachePolicy->second));
             }
-            if (groupId >= 0)
-              op->setDiscardableAttr(
-                  "musa_tle.group_id",
-                  self.getBuilder().getI32IntegerAttr(groupId));
             if (rankRelax)
               op->setDiscardableAttr("musa_tle.tma_rank_relax",
                                      self.getBuilder().getUnitAttr());
@@ -761,7 +757,7 @@ void init_triton_musa_tle_ir(py::module m) {
           py::arg("src"), py::arg("dst"), py::arg("indices"),
           py::arg("completionBarrier") = py::none(),
           py::arg("expectBytes") = -1, py::arg("cachePolicy") = py::none(),
-          py::arg("groupId") = -1, py::arg("rankRelax") = false)
+          py::arg("rankRelax") = false)
       .def("create_pipe_create",
            [](TritonOpBuilder &self, std::vector<mlir::Value> fields,
               int32_t capacity, const std::string &scope,

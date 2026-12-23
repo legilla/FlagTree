@@ -860,8 +860,12 @@ struct Exp2OpConversionApprox
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    if (!op->hasAttr("musa.approx_exp2") ||
-        getIntOrFloatOrPtrBitWidth(elemTy) != 32)
+    bool fastExp2 = op->hasAttr("musa.approx_exp2");
+    if (!fastExp2)
+      if (auto module = op->getParentOfType<ModuleOp>())
+        if (auto attr = module->getAttrOfType<IntegerAttr>("musa.fast_exp2"))
+          fastExp2 = attr.getInt() != 0;
+    if (!fastExp2 || getIntOrFloatOrPtrBitWidth(elemTy) != 32)
       return {};
 
     TritonLLVMOpBuilder b(loc, rewriter);

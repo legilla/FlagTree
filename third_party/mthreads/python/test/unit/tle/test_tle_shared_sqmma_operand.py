@@ -57,7 +57,7 @@ def _shared_trans_view_kernel(x_desc, b1_desc, a2_desc, out1, out2):
     # B (slot 1) of the second.
     acc1 = tle.gpu.wgmma(x, b1, tl.zeros((block, block), dtype=tl.float32), trans_a=True)
     acc1 = tle.gpu.wgmma_wait(0, acc1)
-    acc2 = tle.gpu.wgmma(a2, x, tl.zeros((block, block), dtype=tl.float32), trans_b=True, stage_operand=True)
+    acc2 = tle.gpu.wgmma(a2, x, tl.zeros((block, block), dtype=tl.float32), trans_b=True)
     acc2 = tle.gpu.wgmma_wait(0, acc2)
 
     offsets = tl.arange(0, block)[:, None] * block + tl.arange(0, block)[None, :]
@@ -85,7 +85,7 @@ def _shared_plain_operand_kernel(x_desc, b1_desc, a2_desc, out1, out2):
     # another: the claim pass stages the second consumer into a copy.
     acc1 = tle.gpu.wgmma(x, b1, tl.zeros((block, block), dtype=tl.float32))
     acc1 = tle.gpu.wgmma_wait(0, acc1)
-    acc2 = tle.gpu.wgmma(a2, x, tl.zeros((block, block), dtype=tl.float32), stage_operand=True)
+    acc2 = tle.gpu.wgmma(a2, x, tl.zeros((block, block), dtype=tl.float32))
     acc2 = tle.gpu.wgmma_wait(0, acc2)
 
     offsets = tl.arange(0, block)[:, None] * block + tl.arange(0, block)[None, :]
@@ -113,7 +113,8 @@ def _run_shared_case(kernel):
     b1_desc = TensorDescriptor.from_tensor(b1, block_shape=[_BLOCK, _BLOCK])
     a2_desc = TensorDescriptor.from_tensor(a2, block_shape=[_BLOCK, _BLOCK])
 
-    kernel = kernel[(1, )](x_desc, b1_desc, a2_desc, out1, out2, num_warps=4, num_stages=1)
+    kernel = kernel[(1, )](x_desc, b1_desc, a2_desc, out1, out2, num_warps=4, num_stages=1,
+                           wgmma_stage_operand=True)
     torch.musa.synchronize()
     assert "llvm.musa.sqmma.fmma." in kernel.asm["llir"]
     return (out1.cpu(), out2.cpu()), (x_cpu, b1_cpu, a2_cpu)

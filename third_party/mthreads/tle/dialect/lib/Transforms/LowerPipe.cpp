@@ -746,9 +746,6 @@ class LowerPipePass
                 copy.getIndices(), barrier);
             replacement->setDiscardableAttrs(
                 copy->getDiscardableAttrDictionary());
-            // Copies bound into a cyclic pipe completion barrier belong to
-            // that pipe's completion group, not any standalone group=id attr.
-            replacement->removeDiscardableAttr(ttmg::kTLEDeclaredGroupAttr);
             replacement->setAttr("expect_bytes", copyBuilder.getI32IntegerAttr(
                                                      source.transactionBytes));
             // Each executed copy adds its transaction bytes.  The commit,

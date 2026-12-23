@@ -1104,8 +1104,8 @@ private:
         return f.memdescRoot == root;
       });
       if (field == state.fields.end()) {
-        if (!crossedAnyCommit && kind == PipeTransportKind::TME &&
-            op->hasAttr(musa::kTLEDeclaredGroupAttr) &&
+        bool autoGroup = module->hasAttr("musa_tle.tma_auto_group");
+        if (!crossedAnyCommit && kind == PipeTransportKind::TME && autoGroup &&
             !claimedGroupedTMECopies.contains(op)) {
           auto copy = cast<ttg::TMACopyOp>(op);
           if (copy.getCompletionBarrier())

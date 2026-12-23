@@ -38,7 +38,6 @@ def test_tle_language_import_exports_load_signature():
         "init_value",
         "alias",
         "alias_offset_bytes",
-        "reuse_exclusive",
         "nv_mma_shared_layout",
         "alignment_bytes",
         "_semantic",
@@ -55,8 +54,6 @@ def test_tle_language_import_exports_load_signature():
         "other",
         "is_async",
         "eviction_policy",
-        "group",
-        "rank_relax",
         "_semantic",
     ]
     assert copy_parameters["is_async"].default is False

@@ -1177,6 +1177,55 @@ static LogicalResult prepareWaitLoopCarriedSqmmaTypes(
 
 namespace mlir {
 
+// Kernel-wide opt-in for flash_mla-style time-multiplexed shared unions.
+// Only roots that (a) have an alias view, (b) are not written by a
+// register->shared local store, and (c) are consumed by an SQMMA through a
+// transposed view are marked. The transposed consumer is what would otherwise
+// rewrite the root's physical layout and conflict with the alias view; a
+// direct (non-transposed) consumer still needs the normal layout update.
+static void markAutoReuseExclusiveRoots(ModuleOp module,
+                                        ArrayRef<musa_tle::SqmmaOp> dots) {
+  auto gate = module->getAttrOfType<IntegerAttr>(
+      "musa_tle.alloc_reuse_exclusive");
+  if (!gate || gate.getInt() == 0)
+    return;
+  llvm::DenseSet<Operation *> transposedRoots;
+  for (musa_tle::SqmmaOp dot : dots) {
+    for (Value operand : {dot.getA(), dot.getB()}) {
+      auto trans = operand.getDefiningOp<ttg::MemDescTransOp>();
+      if (!trans)
+        continue;
+      auto root = findRootAlloc(trans.getSrc());
+      if (root)
+        transposedRoots.insert(root.getOperation());
+    }
+  }
+  if (transposedRoots.empty())
+    return;
+  module.walk([&](ttg::LocalAllocOp root) {
+    if (!transposedRoots.contains(root.getOperation()))
+      return;
+    bool hasAliasView = false;
+    bool hasLocalStoreWrite = false;
+    if (auto func = root->getParentOfType<tt::FuncOp>()) {
+      func.walk([&](Operation *candidate) {
+        if (auto alias = dyn_cast<tle::MemDescAliasOp>(candidate)) {
+          auto aliasRoot = findRootAlloc(alias.getSrc());
+          if (aliasRoot && aliasRoot.getOperation() == root.getOperation())
+            hasAliasView = true;
+        } else if (auto store = dyn_cast<ttg::LocalStoreOp>(candidate)) {
+          auto storeRoot = findRootAlloc(store.getDst());
+          if (storeRoot && storeRoot.getOperation() == root.getOperation())
+            hasLocalStoreWrite = true;
+        }
+      });
+    }
+    if (hasAliasView && !hasLocalStoreWrite)
+      root->setAttr("musa_tle.reuse_exclusive",
+                    UnitAttr::get(module.getContext()));
+  });
+}
+
 #define GEN_PASS_DEF_TRITONMUSAGPUTLELOWERSQMMA
 #include "TritonMUSAGPUTransforms/Passes.h.inc"
 
@@ -1197,6 +1246,7 @@ struct TritonMUSAGPUTLELowerSqmmaPass
     if (!dots.empty())
       module->setAttr(kEnableEncodingRematerializationAttr,
                       UnitAttr::get(module.getContext()));
+    markAutoReuseExclusiveRoots(module, dots);
 
     // Preserve upstream's implicit completion at branch and direct-loop
     // boundaries before checking other async uses.

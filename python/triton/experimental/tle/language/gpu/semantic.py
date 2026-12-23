@@ -189,14 +189,8 @@ def validate_common_ir_pointer_copy(src, dst, shape):
         raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
 
 
-def r2s_copy(value, buffer, _semantic, permute_n: bool = False):
-    """Store a register-resident tensor into a shared-memory buffer tile."""
-    memdesc = get_memdesc(buffer, _semantic)
-    _semantic.builder.create_r2s_copy(value.handle, memdesc, bool(permute_n))
-
-
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
-         mask=None, other=None, is_async=False, group: int = -1, rank_relax: bool = False):
+         mask=None, other=None, is_async=False, rank_relax: bool = False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
@@ -226,8 +220,6 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
         copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
         if cache_policy is not None:
             copy_kwargs["cachePolicy"] = cache_policy
-        if group != -1:
-            copy_kwargs["groupId"] = int(group)
         if rank_relax:
             copy_kwargs["rankRelax"] = True
         if completion_barrier is None:
@@ -305,6 +297,16 @@ def to_tensor(buffer, writable, result_type, _semantic):
 
 
 def store_tensor(value, dst, _semantic):
+    from .mthreads import common as mthreads_common
+    options = getattr(getattr(_semantic, "builder", None), "options", None)
+    if mthreads_common.enabled() and bool(getattr(options, "auto_r2s_copy", False)):
+        if tuple(value.shape) != tuple(dst.type.shape):
+            raise ValueError(f"r2s_copy value shape {tuple(value.shape)} must equal the destination tile "
+                             f"shape {tuple(dst.type.shape)}; pass a slot view such as `buffer.slot(i)` for "
+                             "pipelined buffers")
+        memdesc = get_memdesc(dst, _semantic)
+        _semantic.builder.create_r2s_copy(value.handle, memdesc, bool(getattr(options, "r2s_permute_n", False)))
+        return
     if COMMON_IR_ENABLED:
         if tuple(value.shape) != tuple(dst.type.shape) or value.dtype != dst.dtype:
             raise ValueError("GPU CommonIR store_tensor requires the full buffer shape and element type")

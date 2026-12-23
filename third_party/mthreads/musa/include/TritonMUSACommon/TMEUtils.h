@@ -46,8 +46,6 @@ inline constexpr llvm::StringLiteral kTLEPipeDeferredArrivalAttr =
     "musa_tle.pipe_deferred_arrival";
 inline constexpr llvm::StringLiteral kTLEPipeReaderTMEStoreAttr =
     "musa_tle.pipe_reader_tme_store";
-inline constexpr llvm::StringLiteral kTLEDeclaredGroupAttr =
-    "musa_tle.group_id";
 #endif // __TLE__
 
 inline constexpr int32_t kTMEDescSizeBytes = 64;

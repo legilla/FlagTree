@@ -1,4 +1,4 @@
-"""``tle.gpu.r2s_copy``: register -> shared copy op.
+"""Automatic register -> shared copy via ``buf.store`` under ``MUSAOptions.auto_r2s_copy``.
 
 The op currently lowers exactly like ``tl.store(tle.gpu.local_ptr(buf), v)``.
 These tests pin two things:
@@ -26,7 +26,7 @@ require_mthreads_libtriton()
 def _r2s_copy_full_kernel(out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     buf = tle.gpu.alloc((BLOCK_M, BLOCK_N), dtype=tl.float32, nv_mma_shared_layout=False)
     values = (tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]).to(tl.float32)
-    tle.gpu.r2s_copy(values, buf)
+    buf.store(values)
     loaded = tl.load(tle.gpu.local_ptr(buf))
     tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], loaded)
 
@@ -35,7 +35,7 @@ def _r2s_copy_full_kernel(out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
 def _r2s_copy_slot_kernel(out_ptr, STAGE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     buf = tle.gpu.alloc((2, BLOCK_M, BLOCK_N), dtype=tl.float32, nv_mma_shared_layout=False)
     v0 = tl.full((BLOCK_M, BLOCK_N), 3.5, tl.float32)
-    tle.gpu.r2s_copy(v0, buf.slot(0))
+    buf.slot(0).store(v0)
     loaded = tl.load(tle.gpu.local_ptr(buf.slot(0)))
     tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], loaded)
 
@@ -44,7 +44,7 @@ def _r2s_copy_slot_kernel(out_ptr, STAGE: tl.constexpr, BLOCK_M: tl.constexpr, B
 def _r2s_copy_shape_mismatch_kernel(out_ptr):
     buf = tle.gpu.alloc((16, 32), dtype=tl.float32, nv_mma_shared_layout=False)
     v = tl.full((16, 16), 1.0, tl.float32)
-    tle.gpu.r2s_copy(v, buf)
+    buf.store(v)
     tl.store(out_ptr, 0.0)
 
 
@@ -56,7 +56,7 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
     out_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
     acc = tle.gpu.wgmma(a, b, tl.zeros((64, 64), dtype=tl.float32))
     acc = tle.gpu.wgmma_wait(0, acc)
-    tle.gpu.r2s_copy(acc.to(tl.bfloat16), out_buf, permute_n=True)
+    out_buf.store(acc.to(tl.bfloat16))
     # Consume out_buf via SQMMA so LowerSqmma assigns it a PH1 swizzled shared
     # layout (matching the r2s_copy(..., permute_n=True) contract in flash_mla).
     out = tle.gpu.wgmma(out_buf, v, tl.zeros((64, 64), dtype=tl.float32))
@@ -69,7 +69,7 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
 def _r2s_copy_permute_n_blocked_kernel(out_ptr):
     buf = tle.gpu.alloc((32, 64), dtype=tl.float32, nv_mma_shared_layout=False)
     v = tl.full((32, 64), 1.0, tl.float32)
-    tle.gpu.r2s_copy(v, buf, permute_n=True)
+    buf.store(v)
     loaded = tl.load(tle.gpu.local_ptr(buf))
     offsets = tl.arange(0, 32)[:, None] * 64 + tl.arange(0, 64)[None, :]
     tl.store(out_ptr + offsets, loaded)
@@ -84,7 +84,7 @@ def test_r2s_copy_full_buffer_roundtrip():
     block_m, block_n = 32, 64
     device = torch.device("musa")
     out = torch.full((block_m * block_n, ), -1.0, dtype=torch.float32, device=device)
-    _r2s_copy_full_kernel[(1, )](out, block_m, block_n)
+    _r2s_copy_full_kernel[(1, )](out, block_m, block_n, num_warps=4, auto_r2s_copy=True)
     torch.musa.synchronize()
     torch.testing.assert_close(out, _offsets(block_m, block_n, device))
 
@@ -93,14 +93,15 @@ def test_r2s_copy_slot_view_roundtrip():
     block_m, block_n = 32, 64
     device = torch.device("musa")
     out = torch.full((block_m * block_n, ), -1.0, dtype=torch.float32, device=device)
-    _r2s_copy_slot_kernel[(1, )](out, 0, block_m, block_n)
+    _r2s_copy_slot_kernel[(1, )](out, 0, block_m, block_n, num_warps=4, auto_r2s_copy=True)
     torch.musa.synchronize()
     torch.testing.assert_close(out, torch.full((block_m * block_n, ), 3.5, dtype=torch.float32, device=device))
 
 
 def test_r2s_copy_expands_before_tritongpu():
     compiled = compile_musa(_r2s_copy_full_kernel, signature={"out_ptr": "*fp32"},
-                            constexprs={"BLOCK_M": 32, "BLOCK_N": 64})
+                            constexprs={"BLOCK_M": 32, "BLOCK_N": 64},
+                            options={"num_warps": 4, "auto_r2s_copy": True})
     ttir = compiled.asm["ttir"]
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
@@ -123,13 +124,15 @@ def test_r2s_copy_expands_before_tritongpu():
 
 def test_r2s_copy_shape_mismatch_is_rejected():
     with pytest.raises((CompilationError, ValueError)) as excinfo:
-        compile_musa(_r2s_copy_shape_mismatch_kernel, signature={"out_ptr": "*fp32"})
+        compile_musa(_r2s_copy_shape_mismatch_kernel, signature={"out_ptr": "*fp32"},
+                     options={"num_warps": 4, "auto_r2s_copy": True})
     message = str(excinfo.value)
     assert "must equal the destination tile shape" in message or "shapes must match" in message, message
 
 
 def test_r2s_copy_permute_n_lowers_without_lane_swap():
-    compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"})
+    compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"},
+                            options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
     ttir = compiled.asm["ttir"]
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
@@ -143,5 +146,6 @@ def test_r2s_copy_permute_n_rejects_non_sqmma_layout(capfd):
         (CompilationError, RuntimeError),
             match="PassManager::run failed|requires SQMMA reg-lane swap layout",
     ) as excinfo:
-        compile_musa(_r2s_copy_permute_n_blocked_kernel, signature={"out_ptr": "*fp32"})
+        compile_musa(_r2s_copy_permute_n_blocked_kernel, signature={"out_ptr": "*fp32"},
+                     options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
     assert "requires SQMMA reg-lane swap layout" in (str(excinfo.value) + capfd.readouterr().err)

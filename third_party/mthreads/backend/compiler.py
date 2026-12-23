@@ -896,6 +896,16 @@ class MUSAOptions:
     disable_mtgpu_licm: bool = False
     reduce_bst: bool = False
     canonicalize_convert_elemwise: bool = False
+    # Opt-in fusion of flash_mla compiler/TLE features into standard TLE
+    # primitives; all default off so ordinary kernels are byte-identical.
+    fast_exp2: bool = False
+    auto_r2s_copy: bool = False
+    r2s_permute_n: bool = False
+    wgmma_inline_desc: bool = False
+    wgmma_stage_operand: bool = False
+    alloc_reuse_exclusive: bool = False
+    tma_rank_relax: bool = False
+    tma_auto_group: bool = False
     enable_fp8_burst2: bool = False
     fp8_downcast_burst4: bool = False
     exp2_vector_width: int = 1
@@ -1111,6 +1121,12 @@ class MUSABackend(BaseBackend):
         for name in ("reduce_bst", "disable_mtgpu_licm", "canonicalize_convert_elemwise"):
             if type(opts.get(name, False)) is not bool:
                 raise ValueError(f"{name} must be a bool")
+        for name in ("fast_exp2", "auto_r2s_copy", "r2s_permute_n", "wgmma_inline_desc",
+                     "wgmma_stage_operand", "alloc_reuse_exclusive", "tma_rank_relax", "tma_auto_group"):
+            if type(opts.get(name, False)) is not bool:
+                raise ValueError(f"{name} must be a bool")
+        if opts.get("r2s_permute_n", False) and not opts.get("auto_r2s_copy", False):
+            raise ValueError("r2s_permute_n=True requires auto_r2s_copy=True")
         if opts.get("disable_mtgpu_licm", False) and not opts.get("reduce_bst", False):
             raise ValueError("disable_mtgpu_licm=True requires reduce_bst=True to avoid a known "
                              "-mtgpu-licm=0 miscompile")
@@ -1257,6 +1273,16 @@ class MUSABackend(BaseBackend):
                 "musa.canonicalize_convert_elemwise",
                 ir.builder(mod.context).get_int32_attr(1),
             )
+        if opt.alloc_reuse_exclusive:
+            mod.set_attr(
+                "musa_tle.alloc_reuse_exclusive",
+                ir.builder(mod.context).get_int32_attr(1),
+            )
+        if opt.tma_auto_group:
+            mod.set_attr(
+                "musa_tle.tma_auto_group",
+                ir.builder(mod.context).get_int32_attr(1),
+            )
 
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -1277,7 +1303,7 @@ class MUSABackend(BaseBackend):
         # musa_tle.r2s_copy carries a distributed register tensor without a
         # result, so expand it before convert-triton-to-tritongpu while keeping
         # the pre-lowering op visible in the recorded TTIR artifact.
-        if hasattr(mthreads.passes.ttgpuir, "add_tle_lower_r2s_copy"):
+        if opt.auto_r2s_copy and hasattr(mthreads.passes.ttgpuir, "add_tle_lower_r2s_copy"):
             mthreads.passes.ttgpuir.add_tle_lower_r2s_copy(pm)
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
@@ -1386,6 +1412,8 @@ class MUSABackend(BaseBackend):
                      ir.builder(src.context).get_int32_attr(options.local_max_vector_width))
         if options.reduce_bst:
             src.set_attr("musa.reduce_bst", ir.builder(src.context).get_int32_attr(1))
+        if options.fast_exp2:
+            src.set_attr("musa.fast_exp2", ir.builder(src.context).get_int32_attr(1))
         mod = src
         total_num_warps = src.get_int_attr("ttg.total-num-warps")
         launch_num_warps = total_num_warps if total_num_warps is not None else options.num_warps

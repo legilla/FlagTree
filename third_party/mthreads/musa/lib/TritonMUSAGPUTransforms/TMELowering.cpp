@@ -259,9 +259,6 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
               op->getAttr(triton::musa::kTLECompletionGroupAttr))
         asyncCopy->setAttr(triton::musa::kTLECompletionGroupAttr,
                            completionGroup);
-      else if (Attribute declaredGroup =
-                   op->getAttr(triton::musa::kTLEDeclaredGroupAttr))
-        asyncCopy->setAttr(triton::musa::kTLEDeclaredGroupAttr, declaredGroup);
       if (op->hasAttr(triton::musa::kTLEPipeDeferredArrivalAttr)) {
         asyncCopy->setAttr(triton::musa::kTLEPipeDeferredArrivalAttr,
                            rewriter.getUnitAttr());
