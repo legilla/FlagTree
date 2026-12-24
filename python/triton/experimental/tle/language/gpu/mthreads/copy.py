@@ -101,8 +101,9 @@ def normalize_cache_policy(cache_policy):
 
 
 def _has_compatible_rank_relax_shape(buffer_shape: tuple[int, ...], shape: tuple[int, ...]) -> bool:
-    return (bool(shape) and bool(buffer_shape) and math.prod(buffer_shape) == math.prod(shape)
-            and buffer_shape[-1] == shape[-1])
+    return (bool(shape) and bool(buffer_shape) and len(shape) > len(buffer_shape)
+            and all(dim > 0 for dim in buffer_shape) and all(dim > 0 for dim in shape)
+            and math.prod(buffer_shape) == math.prod(shape) and buffer_shape[-1] == shape[-1])
 
 
 def validate_descriptor_copy(desc, buffer, shape, offsets):

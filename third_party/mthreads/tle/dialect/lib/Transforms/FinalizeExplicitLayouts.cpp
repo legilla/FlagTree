@@ -92,6 +92,27 @@ static LogicalResult verifySharedMemDescViewLayouts(ModuleOp module) {
       });
     }
 
+    SmallVector<Value> aliasCheckWorklist(worklist.begin(), worklist.end());
+    bool isOptIn = alloc->hasAttr("musa_tle.reuse_exclusive");
+    if (!isOptIn) {
+      llvm::SmallPtrSet<void *, 16> aliasVisited;
+      while (!aliasCheckWorklist.empty() && !isOptIn) {
+        Value current = aliasCheckWorklist.pop_back_val();
+        if (!aliasVisited.insert(current.getAsOpaquePointer()).second)
+          continue;
+        for (Operation *user : current.getUsers()) {
+          if (user->getName().getStringRef() == "tle.memdesc_alias") {
+            isOptIn = true;
+            break;
+          }
+          if (triton::musa::isCanonicalLandingMemDescViewOp(user))
+            aliasCheckWorklist.push_back(user->getResult(0));
+        }
+      }
+    }
+    if (!isOptIn)
+      return;
+
     SmallVector<triton::gpu::MemDescType> views;
     llvm::SmallPtrSet<void *, 16> visited;
     while (!worklist.empty()) {
@@ -117,7 +138,8 @@ static LogicalResult verifySharedMemDescViewLayouts(ModuleOp module) {
         triton::gpu::MemDescType rhs = views[j];
         if (lhs.getRank() != rhs.getRank() ||
             lhs.getShape() != rhs.getShape() ||
-            lhs.getElementType() != rhs.getElementType())
+            lhs.getElementType() != rhs.getElementType() ||
+            lhs.getAllocShape() != rhs.getAllocShape())
           continue;
         if (triton::musa::areMemDescTypesLayoutEquivalent(lhs, rhs))
           continue;

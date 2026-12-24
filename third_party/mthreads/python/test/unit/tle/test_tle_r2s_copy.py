@@ -78,6 +78,29 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
 
 
 @triton.jit
+def _r2s_copy_aliased_b_sqmma_kernel(p_ptr, b_ptr, out_ptr):
+    layout: tl.constexpr = tle.gpu.swizzled_shared_layout(16, 2, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+    p = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    # B is a differently shaped alias view into a larger shared root. Its
+    # distinct type must never be used to infer an N-permuting P store.
+    b_root = tle.gpu.alloc((128, 64), dtype=tl.bfloat16, layout=layout)
+    b = tle.gpu.alloc((64, 64),
+                      dtype=tl.bfloat16,
+                      layout=layout,
+                      alias=b_root,
+                      alias_offset_bytes=0)
+    rows = tl.arange(0, 64)[:, None]
+    cols = tl.arange(0, 64)[None, :]
+    pv = tl.load(p_ptr + rows * 64 + cols)
+    bv = tl.load(b_ptr + rows * 64 + cols)
+    p.store(pv)
+    tl.store(tle.gpu.local_ptr(b), bv)
+    out = tle.gpu.wgmma(p, b, tl.zeros((64, 64), dtype=tl.float32))
+    out = tle.gpu.wgmma_wait(0, out)
+    tl.store(out_ptr + rows * 64 + cols, out)
+
+
+@triton.jit
 def _r2s_copy_sqmma_without_paired_alias_kernel(out_ptr):
     a = tle.gpu.alloc((64, 16), dtype=tl.bfloat16, nv_mma_shared_layout=True)
     b = tle.gpu.alloc((16, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
@@ -157,15 +180,32 @@ def test_r2s_copy_shape_mismatch_is_rejected():
     assert "must equal the destination tile shape" in message or "shapes must match" in message, message
 
 
-def test_r2s_copy_permute_n_is_auto_selected_for_paired_sqmma_view():
+def test_r2s_copy_does_not_infer_permute_n_from_paired_alias():
     compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"},
                             options={"num_warps": 4, "auto_r2s_copy": True})
     ttir = compiled.asm["ttir"]
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
-    assert "musa_tle.r2s_permute_n" in ttgir, ttgir
+    # N-permutation is an explicit semantic contract, never inferred from a
+    # memdesc_alias type/layout mismatch.
+    assert "musa_tle.r2s_permute_n" not in ttgir, ttgir
     assert "musa_tle.r2s_permute_n" not in llir, llir
     assert "musa_tle.r2s_copy" in ttir, ttir
+    assert "musa_tle.r2s_copy" in ttgir, ttgir
+
+
+def test_r2s_copy_aliased_b_sqmma_matches_reference_numerically():
+    torch.manual_seed(7)
+    device = torch.device("musa")
+    p = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    b = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    out = torch.empty((64, 64), dtype=torch.float32, device=device)
+    compiled = _r2s_copy_aliased_b_sqmma_kernel[(1, )](p, b, out, num_warps=4, auto_r2s_copy=True)
+    torch.musa.synchronize()
+    ttgir = compiled.asm["ttgir"]
+    assert "musa_tle.r2s_permute_n" not in ttgir, ttgir
+    expected = p.cpu().float() @ b.cpu().float()
+    torch.testing.assert_close(out.cpu(), expected, rtol=5e-2, atol=1e-1)
 
 
 def test_r2s_copy_keeps_lane_swap_without_sqmma_consumer():

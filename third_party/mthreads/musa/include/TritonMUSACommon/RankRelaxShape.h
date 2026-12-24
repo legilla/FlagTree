@@ -13,7 +13,7 @@ namespace detail {
 template <typename LhsT, typename RhsT>
 inline bool hasCompatibleTMERankRelaxShapeImpl(llvm::ArrayRef<LhsT> lhs,
                                                llvm::ArrayRef<RhsT> rhs) {
-  if (lhs.empty() || rhs.empty() ||
+  if (lhs.empty() || rhs.empty() || lhs.size() <= rhs.size() ||
       static_cast<int64_t>(lhs.back()) != static_cast<int64_t>(rhs.back()))
     return false;
   auto product = [](auto shape) -> std::optional<int64_t> {
@@ -33,7 +33,8 @@ inline bool hasCompatibleTMERankRelaxShapeImpl(llvm::ArrayRef<LhsT> lhs,
 } // namespace detail
 
 // A TME descriptor block may flatten onto a lower-rank shared tile only when
-// both views describe the same element count and share the trailing dim.
+// the descriptor block has strictly higher rank, both views describe the same
+// positive element count, and they share the trailing dim.
 inline bool hasCompatibleTMERankRelaxShape(llvm::ArrayRef<int64_t> lhs,
                                            llvm::ArrayRef<int64_t> rhs) {
   return detail::hasCompatibleTMERankRelaxShapeImpl(lhs, rhs);

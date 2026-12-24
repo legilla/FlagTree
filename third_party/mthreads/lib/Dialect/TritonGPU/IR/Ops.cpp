@@ -1057,8 +1057,8 @@ LogicalResult TMACopyOp::verify() {
            << blockTy.getRank() << " indices, got " << getIndices().size();
   }
   if (memDescTy.getShape() != blockTy.getShape() &&
-      !triton::musa::hasCompatibleTMERankRelaxShape(memDescTy.getShape(),
-                                                    blockTy.getShape()))
+      !triton::musa::hasCompatibleTMERankRelaxShape(blockTy.getShape(),
+                                                    memDescTy.getShape()))
     return emitOpError("memdesc shape must match descriptor block shape");
   if (memDescTy.getElementType() != blockTy.getElementType()) {
     return emitOpError("memdesc element type must match descriptor element "

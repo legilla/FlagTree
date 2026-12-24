@@ -210,8 +210,8 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
   auto memDescTy = globalToLocal ? dstMemDescTy : srcMemDescTy;
   auto descBlockTy = descTy.getSignlessBlockType();
   if (memDescTy.getShape() != descBlockTy.getShape() &&
-      !triton::musa::hasCompatibleTMERankRelaxShape(memDescTy.getShape(),
-                                                    descBlockTy.getShape()))
+      !triton::musa::hasCompatibleTMERankRelaxShape(descBlockTy.getShape(),
+                                                    memDescTy.getShape()))
     return op.emitOpError("memdesc shape must match descriptor block shape");
   if (memDescTy.getElementType() != descBlockTy.getElementType())
     return op.emitOpError("memdesc element type must match descriptor element "

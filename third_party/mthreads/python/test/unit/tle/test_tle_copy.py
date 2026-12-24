@@ -78,6 +78,20 @@ def _tma_copy_smem_to_desc_kernel(desc, BLOCK_M: tl.constexpr, BLOCK_N: tl.const
 
 
 @triton.jit
+def _tma_rank_relax_same_rank_reshape_kernel(desc, out):
+    smem = tle.gpu.alloc((2, 4, 64), dtype=tl.float16, nv_mma_shared_layout=False)
+    tle.gpu.copy(desc, smem, (4, 2, 64), (0, 0, 0))
+    tl.store(out, 0.0)
+
+
+@triton.jit
+def _tma_rank_relax_desc_rank_lower_kernel(desc, out):
+    smem = tle.gpu.alloc((2, 4, 64), dtype=tl.float16, nv_mma_shared_layout=False)
+    tle.gpu.copy(desc, smem, (4, 64), (0, 0))
+    tl.store(out, 0.0)
+
+
+@triton.jit
 def _tma_copy_missing_offsets_kernel(desc, BLOCK: tl.constexpr):
     smem = tle.gpu.alloc((BLOCK, ), dtype=tl.float16, nv_mma_shared_layout=False)
     tle.gpu.copy(desc, smem, (BLOCK, ))
@@ -396,6 +410,28 @@ def test_tle_copy_masked_roundtrip_runtime(other):
     torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
     expected[53:] = 99.0
     torch.testing.assert_close(masked_dst.cpu(), expected, rtol=0, atol=0)
+
+
+def test_mthreads_rank_relax_shape_helper_rejects_invalid_cases():
+    from triton.experimental.tle.language.gpu.mthreads.copy import _has_compatible_rank_relax_shape
+
+    assert _has_compatible_rank_relax_shape((4, 64), (2, 2, 64))
+    assert not _has_compatible_rank_relax_shape((2, 4, 64), (4, 2, 64))
+    assert not _has_compatible_rank_relax_shape((2, 4, 64), (4, 64))
+    assert not _has_compatible_rank_relax_shape((2, 0, 64), (2, 0, 1, 64))
+    assert not _has_compatible_rank_relax_shape((0, 64), (0, 1, 64))
+
+
+def test_tle_tma_rank_relax_rejects_same_rank_reshape():
+    with pytest.raises((CompilationError, ValueError), match="copy shape .* must match buffer shape"):
+        compile_musa(_tma_rank_relax_same_rank_reshape_kernel,
+                     signature={"desc": "tensordesc<fp16[4,2,64]>", "out": "*fp32"})
+
+
+def test_tle_tma_rank_relax_rejects_descriptor_rank_below_memdesc():
+    with pytest.raises((CompilationError, ValueError), match="copy shape .* must match buffer shape"):
+        compile_musa(_tma_rank_relax_desc_rank_lower_kernel,
+                     signature={"desc": "tensordesc<fp16[4,64]>", "out": "*fp32"})
 
 
 @pytest.mark.skipif(not torch.musa.is_available(), reason="MUSA device is not available")
