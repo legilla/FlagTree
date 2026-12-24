@@ -2,6 +2,7 @@
 #define TRITONMUSA_COMMON_TME_UTILS_H
 
 #include "Dialect/MUSA/IR/Dialect.h"
+#include "TritonMUSACommon/RankRelaxShape.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
@@ -954,24 +955,6 @@ struct TLETMECopySegment {
   unsigned rowAxis = 0;
   unsigned leadingAxis = 0;
 };
-
-inline bool hasCompatibleTMERankRelaxShape(ArrayRef<int64_t> lhs,
-                                           ArrayRef<int64_t> rhs) {
-  if (lhs.empty() || rhs.empty() || lhs.back() != rhs.back())
-    return false;
-  auto checkedProduct = [](ArrayRef<int64_t> shape) -> std::optional<int64_t> {
-    int64_t total = 1;
-    for (int64_t dim : shape) {
-      if (dim <= 0 || total > std::numeric_limits<int64_t>::max() / dim)
-        return std::nullopt;
-      total *= dim;
-    }
-    return total;
-  };
-  auto lhsElems = checkedProduct(lhs);
-  auto rhsElems = checkedProduct(rhs);
-  return lhsElems && rhsElems && *lhsElems == *rhsElems;
-}
 
 inline FailureOr<SmallVector<TLETMECopySegment>>
 getTLETMECopySegments(ttg::MemDescType type, ArrayRef<int32_t> blockShape,

@@ -78,8 +78,7 @@ def MTGPU_SqmmaOp : MTGPU_Op<"sqmma", [
                    DefaultValuedAttr<MTGPU_SQMMA_AccumulationModeAttr,
                                      "::mlir::triton::mtgpu::SQMMAAccumulationMode::hardware">:$accMode,
                    DefaultValuedAttr<I32Attr, "0">:$inputPrecision,
-                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-                   DefaultValuedAttr<BoolAttr, "false">:$inlineDesc);
+                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc);
   let results = (outs MTGPU_SQMMACarrierType:$d);
   let assemblyFormat =
       "$a `,` $b `,` $c (`,` $useC^)? attr-dict `:` type($a) `*` type($b) `->` type($d)";

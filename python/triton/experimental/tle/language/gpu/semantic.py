@@ -190,7 +190,7 @@ def validate_common_ir_pointer_copy(src, dst, shape):
 
 
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
-         mask=None, other=None, is_async=False, rank_relax: bool = False):
+         mask=None, other=None, is_async=False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
@@ -220,8 +220,6 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
         copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
         if cache_policy is not None:
             copy_kwargs["cachePolicy"] = cache_policy
-        if rank_relax:
-            copy_kwargs["rankRelax"] = True
         if completion_barrier is None:
             _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, **copy_kwargs)
         else:
@@ -305,7 +303,7 @@ def store_tensor(value, dst, _semantic):
                              f"shape {tuple(dst.type.shape)}; pass a slot view such as `buffer.slot(i)` for "
                              "pipelined buffers")
         memdesc = get_memdesc(dst, _semantic)
-        _semantic.builder.create_r2s_copy(value.handle, memdesc, bool(getattr(options, "r2s_permute_n", False)))
+        _semantic.builder.create_r2s_copy(value.handle, memdesc)
         return
     if COMMON_IR_ENABLED:
         if tuple(value.shape) != tuple(dst.type.shape) or value.dtype != dst.dtype:

@@ -438,9 +438,14 @@ struct ConvertTritonMUSAGPUToLLVM
       } else {
         return WalkResult::advance();
       }
-      if (failed(triton::musa::getTLETMECopySegments(
-              dyn_cast<triton::gpu::MemDescType>(shared.getType()), shape,
-              /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax")))) {
+      auto memDescTy = dyn_cast<triton::gpu::MemDescType>(shared.getType());
+      bool allowFlatten =
+          memDescTy && shape.size() != memDescTy.getRank() &&
+          triton::musa::hasCompatibleTMERankRelaxShape(
+              llvm::ArrayRef<int32_t>(shape.begin(), shape.end()),
+              memDescTy.getShape());
+      if (failed(triton::musa::getTLETMECopySegments(memDescTy, shape,
+                                                     allowFlatten))) {
         op->emitError(
             "unsupported TLE TME physical shared layout or block shape");
         return WalkResult::interrupt();

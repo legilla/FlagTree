@@ -113,8 +113,7 @@ def _run_shared_case(kernel):
     b1_desc = TensorDescriptor.from_tensor(b1, block_shape=[_BLOCK, _BLOCK])
     a2_desc = TensorDescriptor.from_tensor(a2, block_shape=[_BLOCK, _BLOCK])
 
-    kernel = kernel[(1, )](x_desc, b1_desc, a2_desc, out1, out2, num_warps=4, num_stages=1,
-                           wgmma_stage_operand=True)
+    kernel = kernel[(1, )](x_desc, b1_desc, a2_desc, out1, out2, num_warps=4, num_stages=1)
     torch.musa.synchronize()
     assert "llvm.musa.sqmma.fmma." in kernel.asm["llir"]
     return (out1.cpu(), out2.cpu()), (x_cpu, b1_cpu, a2_cpu)

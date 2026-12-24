@@ -434,6 +434,50 @@ static Region *scopeRegionFor(Operation *op) {
   return op->getParentRegion();
 }
 
+// MP31 exposes a 192 KiB static shared-memory budget. Bound the private copy
+// that stages a divergent SQMMA operand contract against the current module
+// allocations before materializing it.
+static constexpr int64_t kMaxStaticSharedMemoryBytes = 196608;
+
+static std::optional<int64_t> getMemDescStorageBytes(ttg::MemDescType type) {
+  ArrayRef<int64_t> shape = type.getAllocShape();
+  if (shape.empty())
+    shape = type.getShape();
+  if (shape.empty())
+    return std::nullopt;
+  int64_t elements = 1;
+  for (int64_t dim : shape) {
+    if (dim <= 0 || elements > std::numeric_limits<int64_t>::max() / dim)
+      return std::nullopt;
+    elements *= dim;
+  }
+  int64_t elemBytes = (type.getElementTypeBitWidth() + 7) / 8;
+  if (elemBytes <= 0 ||
+      elements > std::numeric_limits<int64_t>::max() / elemBytes)
+    return std::nullopt;
+  return elements * elemBytes;
+}
+
+static std::optional<int64_t> getModuleSharedMemoryBytes(ModuleOp module) {
+  int64_t total = 0;
+  bool valid = true;
+  module.walk([&](ttg::LocalAllocOp alloc) {
+    if (!valid)
+      return;
+    auto memDescTy = dyn_cast<ttg::MemDescType>(alloc.getType());
+    auto bytes = memDescTy ? getMemDescStorageBytes(memDescTy)
+                           : std::optional<int64_t>{};
+    if (!bytes) {
+      valid = false;
+      return;
+    }
+    total += *bytes;
+  });
+  if (!valid)
+    return std::nullopt;
+  return total;
+}
+
 static LogicalResult stageOperand(musa_tle::SqmmaOp op, unsigned operandIdx,
                                   SqmmaOperandPlan plan,
                                   StagedBuffers &staged) {
@@ -476,6 +520,14 @@ static LogicalResult stageOperand(musa_tle::SqmmaOp op, unsigned operandIdx,
 
   OpBuilder builder(anchor);
   if (!fresh) {
+    ModuleOp enclosing = op->getParentOfType<ModuleOp>();
+    auto stagedBytes = getMemDescStorageBytes(freshTy);
+    auto usedBytes = enclosing ? getModuleSharedMemoryBytes(enclosing)
+                               : std::optional<int64_t>{};
+    if (!stagedBytes || !usedBytes ||
+        *usedBytes > kMaxStaticSharedMemoryBytes - *stagedBytes)
+      return op.emitOpError(
+          "staging divergent SQMMA operand exceeds shared-memory budget");
     fresh = ttg::LocalAllocOp::create(builder, op.getLoc(), freshTy);
     musa::setSqmmaAttrs(fresh.getDefiningOp(), operandIdx, elemBytes, rowMajor);
     staged.push_back({key, fresh});
@@ -542,8 +594,7 @@ updateOperandLayout(musa_tle::SqmmaOp op, unsigned operandIdx,
 
   if (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
     if (auto oldIdx = musa::getSqmmaOpIdx(trans.getOperation()))
-      if (*oldIdx != static_cast<int64_t>(operandIdx) &&
-          op->hasAttr("musa_tle.sqmma_stage_operand")) {
+      if (*oldIdx != static_cast<int64_t>(operandIdx)) {
         SqmmaOperandPlan stagedPlan = plan;
         stagedPlan.staged = true;
         return stageOperand(op, operandIdx, stagedPlan, staged);
@@ -1177,7 +1228,107 @@ static LogicalResult prepareWaitLoopCarriedSqmmaTypes(
 
 namespace mlir {
 
-// Kernel-wide opt-in for flash_mla-style time-multiplexed shared unions.
+// Resolve a memdesc view chain back to its root allocation while recording
+// whether any alias view on the way carries a physically distinct explicit
+// shared layout (a kernel-coordinated paired view, e.g. the permuted V tile).
+static ttg::LocalAllocOp
+findRootAllocWithDistinctAlias(Value value, bool &hasAliasView,
+                               bool &hasDistinctAlias) {
+  llvm::SmallPtrSet<void *, 16> visited;
+  while (value && visited.insert(value.getAsOpaquePointer()).second) {
+    if (auto alloc = value.getDefiningOp<ttg::LocalAllocOp>())
+      return alloc;
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+      auto partitions = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
+          argument.getOwner()->getParentOp());
+      if (!partitions ||
+          argument.getArgNumber() >= partitions.getExplicitCaptures().size())
+        break;
+      value = partitions.getExplicitCaptures()[argument.getArgNumber()];
+      continue;
+    }
+    Operation *def = value.getDefiningOp();
+    if (!def)
+      break;
+    if (auto alias = dyn_cast<tle::MemDescAliasOp>(def)) {
+      hasAliasView = true;
+      auto srcTy = dyn_cast<ttg::MemDescType>(alias.getSrc().getType());
+      auto dstTy = dyn_cast<ttg::MemDescType>(alias.getType());
+      if (srcTy && dstTy &&
+          (!srcTy.getEncoding() ||
+           !triton::musa::areMemDescTypesLayoutEquivalent(srcTy, dstTy)))
+        hasDistinctAlias = true;
+      value = alias.getSrc();
+      continue;
+    }
+    if (auto index = dyn_cast<ttg::MemDescIndexOp>(def))
+      value = index.getSrc();
+    else if (auto subslice = dyn_cast<ttg::MemDescSubsliceOp>(def))
+      value = subslice.getSrc();
+    else if (auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(def))
+      value = reinterpret.getSrc();
+    else if (auto reshape = dyn_cast<ttg::MemDescReshapeOp>(def))
+      value = reshape.getSrc();
+    else if (auto trans = dyn_cast<ttg::MemDescTransOp>(def))
+      value = trans.getSrc();
+    else
+      break;
+  }
+  return {};
+}
+
+// Auto-select the register-lane permutation for r2s_copy stores.
+//
+// Skipping the PH1 register-to-lane shuffle changes the logical element order
+// stored in SMEM, so it is only legal when the sole consumer is the A operand
+// of an SQMMA dot whose B operand comes from a kernel-declared paired view
+// (a tle.memdesc_alias with a physically distinct explicit shared layout, the
+// contract flash_mla uses for its permuted V tiles). Every other pattern keeps
+// the ordinary lane-shuffling store so normal kernels are unaffected.
+static void markAutoR2SPermuteN(ModuleOp module) {
+  module.walk([&](ttg::LocalStoreOp store) {
+    if (!store->hasAttr("musa_tle.r2s_copy") ||
+        store->hasAttr("musa_tle.r2s_permute_n"))
+      return;
+    Value dst = store.getDst();
+    auto dstTy = dyn_cast<ttg::MemDescType>(dst.getType());
+    if (!dstTy || !dstTy.getEncoding())
+      return;
+    SmallVector<musa_tle::SqmmaOp> consumers;
+    for (Operation *user : dst.getUsers()) {
+      if (user == store.getOperation())
+        continue;
+      // LowerR2SCopy leaves behind a dead local_pointers view for the store.
+      if (isa<musa_tle::LocalPointersOp>(user) && user->use_empty())
+        continue;
+      auto dot = dyn_cast<musa_tle::SqmmaOp>(user);
+      if (!dot || dot.getA() != dst)
+        return;
+      consumers.push_back(dot);
+    }
+    if (consumers.empty())
+      return;
+    // Every consumer of the stored tile must be an operand-A SQMMA whose
+    // paired operand B is backed by a kernel-declared distinct-layout alias.
+    llvm::SmallPtrSet<void *, 4> pairedRoots;
+    for (musa_tle::SqmmaOp dot : consumers) {
+      bool hasAliasView = false;
+      bool hasDistinctAlias = false;
+      ttg::LocalAllocOp root = findRootAllocWithDistinctAlias(
+          dot.getB(), hasAliasView, hasDistinctAlias);
+      if (!root || !hasDistinctAlias)
+        return;
+      pairedRoots.insert(root.getOperation());
+    }
+    if (pairedRoots.size() != 1)
+      return;
+    store->setAttr("musa_tle.r2s_permute_n",
+                   UnitAttr::get(module.getContext()));
+  });
+}
+
+// Kernel-wide automatic marking for flash_mla-style time-multiplexed shared
+// unions.
 // Only roots that (a) have an alias view, (b) are not written by a
 // register->shared local store, and (c) are consumed by an SQMMA through a
 // transposed view are marked. The transposed consumer is what would otherwise
@@ -1185,10 +1336,6 @@ namespace mlir {
 // direct (non-transposed) consumer still needs the normal layout update.
 static void markAutoReuseExclusiveRoots(ModuleOp module,
                                         ArrayRef<musa_tle::SqmmaOp> dots) {
-  auto gate = module->getAttrOfType<IntegerAttr>(
-      "musa_tle.alloc_reuse_exclusive");
-  if (!gate || gate.getInt() == 0)
-    return;
   llvm::DenseSet<Operation *> transposedRoots;
   for (musa_tle::SqmmaOp dot : dots) {
     for (Value operand : {dot.getA(), dot.getB()}) {
@@ -1246,6 +1393,7 @@ struct TritonMUSAGPUTLELowerSqmmaPass
     if (!dots.empty())
       module->setAttr(kEnableEncodingRematerializationAttr,
                       UnitAttr::get(module.getContext()));
+    markAutoR2SPermuteN(module);
     markAutoReuseExclusiveRoots(module, dots);
 
     // Preserve upstream's implicit completion at branch and direct-loop
@@ -1325,7 +1473,7 @@ struct TritonMUSAGPUTLELowerSqmmaPass
           it->second.encoding != entry.plan.landingTy.getEncoding()) {
         bool exclusive = it->second.reuseExclusive || entry.plan.reuseExclusive;
         it->second.reuseExclusive = exclusive;
-        if (!exclusive && entry.dot->hasAttr("musa_tle.sqmma_stage_operand"))
+        if (!exclusive)
           entry.plan.staged = true;
       }
     }
@@ -1401,8 +1549,6 @@ struct TritonMUSAGPUTLELowerSqmmaPass
             static_cast<int32_t>(dot.getInputPrecision()), 0);
         nativeDot->setAttr(musa_tle::kMUSATLEExplicitSqmmaAttr,
                            builder.getUnitAttr());
-        if (dot.getInlineDesc())
-          nativeDot->setAttr("inlineDesc", builder.getBoolAttr(true));
         nativeAccumulators[dot.getD()] = nativeDot.getD();
         for (OpOperand &use :
              llvm::make_early_inc_range(dot.getD().getUses())) {

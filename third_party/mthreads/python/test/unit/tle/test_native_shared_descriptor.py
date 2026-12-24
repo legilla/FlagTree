@@ -291,11 +291,10 @@ def test_pointer_copies_sg16_succeed_for_both_operands(abi):
     llir = _pointer_copy_llir(abi, _SG16, _SG16)
     assert "llvm.musa.sqmma" in llir
     assert "llvm.musa.tme" not in llir
-    if abi.startswith("native_"):
-        assert "llvm.musa.sqmma.desc." not in llir
-        assert str((5 << 18) | (1 << 21)) in llir
-    else:
-        assert "llvm.musa.sqmma.desc.i8" in llir
+    # PH1 descriptor encoding is representable for this shape, so the cost
+    # model auto-selects the inline descriptor for every ABI.
+    assert "llvm.musa.sqmma.desc." not in llir
+    assert str((5 << 18) | (1 << 21)) in llir
 
 
 @pytest.mark.parametrize("abi", _ABIS)

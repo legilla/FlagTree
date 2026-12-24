@@ -1,3 +1,4 @@
+#include "TritonMUSACommon/RankRelaxShape.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -1055,31 +1056,10 @@ LogicalResult TMACopyOp::verify() {
     return emitOpError("expects ")
            << blockTy.getRank() << " indices, got " << getIndices().size();
   }
-  const bool rankRelax = (*this)->hasAttr("musa_tle.tma_rank_relax");
-  if (rankRelax) {
-    auto checkedProduct =
-        [](ArrayRef<int64_t> shape) -> std::optional<int64_t> {
-      if (shape.empty())
-        return std::nullopt;
-      int64_t total = 1;
-      constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
-      for (int64_t dim : shape) {
-        if (dim <= 0 || total > kMax / dim)
-          return std::nullopt;
-        total *= dim;
-      }
-      return total;
-    };
-    auto memDescCount = checkedProduct(memDescTy.getShape());
-    auto blockCount = checkedProduct(blockTy.getShape());
-    if (!memDescCount || !blockCount || *memDescCount != *blockCount ||
-        memDescTy.getShape().back() != blockTy.getShape().back()) {
-      return emitOpError("rank-relaxed memdesc shape must preserve element "
-                         "count and trailing dim of descriptor block shape");
-    }
-  } else if (memDescTy.getShape() != blockTy.getShape()) {
+  if (memDescTy.getShape() != blockTy.getShape() &&
+      !triton::musa::hasCompatibleTMERankRelaxShape(memDescTy.getShape(),
+                                                    blockTy.getShape()))
     return emitOpError("memdesc shape must match descriptor block shape");
-  }
   if (memDescTy.getElementType() != blockTy.getElementType()) {
     return emitOpError("memdesc element type must match descriptor element "
                        "type");

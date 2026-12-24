@@ -1230,11 +1230,6 @@ def wgmma(
     trans_a = _require_wgmma_bool(trans_a, "trans_a")
     trans_b = _require_wgmma_bool(trans_b, "trans_b")
     mthreads_enabled = mthreads_common.enabled()
-    mthreads_wgmma_options = getattr(_semantic.builder, "options", None)
-    inline_desc = (mthreads_enabled
-                   and bool(getattr(mthreads_wgmma_options, "wgmma_inline_desc", False)))
-    stage_operand = (mthreads_enabled
-                     and bool(getattr(mthreads_wgmma_options, "wgmma_stage_operand", False)))
 
     if mthreads_enabled:
         a, b = mthreads_wgmma.prepare_operands(a, b, acc, trans_a, trans_b, _semantic)
@@ -1309,30 +1304,14 @@ def wgmma(
     a_handle = tle_semantic.get_memdesc(a,
                                         _semantic) if isinstance(a, tle.buffered_tensor) and not trans_a else a.handle
     b_handle = b.handle if trans_b else tle_semantic.get_memdesc(b, _semantic)
-    if inline_desc or stage_operand:
-        kwargs = {}
-        if inline_desc:
-            kwargs["inlineDesc"] = bool(inline_desc)
-        if stage_operand:
-            kwargs["stageOperand"] = bool(stage_operand)
-        result = builder.create_tle_wgmma(
-            a_handle,
-            b_handle,
-            acc_handle,
-            input_precision,
-            max_num_imprecise_acc,
-            True,
-            **kwargs,
-        )
-    else:
-        result = builder.create_tle_wgmma(
-            a_handle,
-            b_handle,
-            acc_handle,
-            input_precision,
-            max_num_imprecise_acc,
-            True,
-        )
+    result = builder.create_tle_wgmma(
+        a_handle,
+        b_handle,
+        acc_handle,
+        input_precision,
+        max_num_imprecise_acc,
+        True,
+    )
     return tensor(result, ret_ty)
 
 
@@ -1750,10 +1729,6 @@ def copy(
     if other is not None and mask is None:
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
-    mthreads_copy_options = getattr(_semantic.builder, "options", None)
-    rank_relax_val = (mthreads_enabled
-                      and bool(getattr(mthreads_copy_options, "tma_rank_relax", False)))
-
     if tle_semantic.COMMON_IR_ENABLED:
         from triton._flagtree_backend import FLAGTREE_BACKEND
 
@@ -1786,8 +1761,7 @@ def copy(
                 mthreads_copy.validate_normal_copy(src, dst, shape, direction)
             else:
                 buffer = dst if src is descriptor else src
-                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets,
-                                                                 rank_relax=rank_relax_val)
+                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
         if descriptor is not None:
             if offsets is None:
                 raise ValueError("TMA copy requires offsets")
@@ -1817,7 +1791,6 @@ def copy(
             completion_barrier=barrier_slot,
             eviction_policy=eviction_policy,
             cache_policy=cache_policy,
-            rank_relax=rank_relax_val,
         )
     if is_normcopy:
         if barrier is not None:
@@ -1841,7 +1814,6 @@ def copy(
             offsets,
             barrier_slot,
             cache_policy=cache_policy,
-            rank_relax=rank_relax_val,
             _semantic=_semantic,
         )
     else:

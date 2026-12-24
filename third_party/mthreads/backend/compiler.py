@@ -900,11 +900,6 @@ class MUSAOptions:
     # primitives; all default off so ordinary kernels are byte-identical.
     fast_exp2: bool = False
     auto_r2s_copy: bool = False
-    r2s_permute_n: bool = False
-    wgmma_inline_desc: bool = False
-    wgmma_stage_operand: bool = False
-    alloc_reuse_exclusive: bool = False
-    tma_rank_relax: bool = False
     tma_auto_group: bool = False
     enable_fp8_burst2: bool = False
     fp8_downcast_burst4: bool = False
@@ -1121,12 +1116,9 @@ class MUSABackend(BaseBackend):
         for name in ("reduce_bst", "disable_mtgpu_licm", "canonicalize_convert_elemwise"):
             if type(opts.get(name, False)) is not bool:
                 raise ValueError(f"{name} must be a bool")
-        for name in ("fast_exp2", "auto_r2s_copy", "r2s_permute_n", "wgmma_inline_desc",
-                     "wgmma_stage_operand", "alloc_reuse_exclusive", "tma_rank_relax", "tma_auto_group"):
+        for name in ("fast_exp2", "auto_r2s_copy", "tma_auto_group"):
             if type(opts.get(name, False)) is not bool:
                 raise ValueError(f"{name} must be a bool")
-        if opts.get("r2s_permute_n", False) and not opts.get("auto_r2s_copy", False):
-            raise ValueError("r2s_permute_n=True requires auto_r2s_copy=True")
         if opts.get("disable_mtgpu_licm", False) and not opts.get("reduce_bst", False):
             raise ValueError("disable_mtgpu_licm=True requires reduce_bst=True to avoid a known "
                              "-mtgpu-licm=0 miscompile")
@@ -1271,11 +1263,6 @@ class MUSABackend(BaseBackend):
         if opt.canonicalize_convert_elemwise:
             mod.set_attr(
                 "musa.canonicalize_convert_elemwise",
-                ir.builder(mod.context).get_int32_attr(1),
-            )
-        if opt.alloc_reuse_exclusive:
-            mod.set_attr(
-                "musa_tle.alloc_reuse_exclusive",
                 ir.builder(mod.context).get_int32_attr(1),
             )
         if opt.tma_auto_group:

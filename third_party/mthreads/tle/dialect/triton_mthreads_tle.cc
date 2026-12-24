@@ -733,8 +733,7 @@ void init_triton_musa_tle_ir(py::module m) {
           [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
              std::vector<mlir::Value> indices, py::object completionBarrier,
              int32_t expectBytes,
-             std::optional<std::pair<int32_t, int32_t>> cachePolicy,
-             bool rankRelax) -> void {
+             std::optional<std::pair<int32_t, int32_t>> cachePolicy) -> void {
             mlir::Value barrier;
             if (!completionBarrier.is_none())
               barrier = py::cast<mlir::Value>(completionBarrier);
@@ -750,14 +749,10 @@ void init_triton_musa_tle_ir(py::module m) {
                   musa::kTMEOuterPersistenceAttr,
                   self.getBuilder().getI32IntegerAttr(cachePolicy->second));
             }
-            if (rankRelax)
-              op->setDiscardableAttr("musa_tle.tma_rank_relax",
-                                     self.getBuilder().getUnitAttr());
           },
           py::arg("src"), py::arg("dst"), py::arg("indices"),
           py::arg("completionBarrier") = py::none(),
-          py::arg("expectBytes") = -1, py::arg("cachePolicy") = py::none(),
-          py::arg("rankRelax") = false)
+          py::arg("expectBytes") = -1, py::arg("cachePolicy") = py::none())
       .def("create_pipe_create",
            [](TritonOpBuilder &self, std::vector<mlir::Value> fields,
               int32_t capacity, const std::string &scope,
@@ -916,19 +911,15 @@ void init_triton_musa_tle_ir(py::module m) {
           "create_tle_wgmma",
           [](TritonOpBuilder &self, mlir::Value a, mlir::Value b, mlir::Value c,
              mlir::triton::InputPrecision inputPrecision,
-             int maxNumImpreciseAcc, bool isAsync, bool inlineDesc,
-             bool stageOperand) -> mlir::Value {
-            auto op = self.create<mlir::triton::musa_tle::SqmmaOp>(
-                c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
-                isAsync, inlineDesc);
-            if (stageOperand)
-              op->setAttr("musa_tle.sqmma_stage_operand",
-                          self.getBuilder().getUnitAttr());
-            return op.getD();
+             int maxNumImpreciseAcc, bool isAsync) -> mlir::Value {
+            return self
+                .create<mlir::triton::musa_tle::SqmmaOp>(
+                    c.getType(), a, b, c, inputPrecision, maxNumImpreciseAcc,
+                    isAsync)
+                .getD();
           },
           py::arg("a"), py::arg("b"), py::arg("c"), py::arg("inputPrecision"),
-          py::arg("maxNumImpreciseAcc"), py::arg("isAsync"),
-          py::arg("inlineDesc") = false, py::arg("stageOperand") = false)
+          py::arg("maxNumImpreciseAcc"), py::arg("isAsync"))
       .def("create_tle_wgmma_wait",
            [](TritonOpBuilder &self, mlir::Value input,
               unsigned pendings) -> mlir::Value {
@@ -950,11 +941,10 @@ void init_triton_musa_tle_ir(py::module m) {
            })
       .def(
           "create_r2s_copy",
-          [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
-             bool permuteN) {
-            self.create<mlir::triton::musa_tle::R2SCopyOp>(src, dst, permuteN);
+          [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst) {
+            self.create<mlir::triton::musa_tle::R2SCopyOp>(src, dst);
           },
-          py::arg("src"), py::arg("dst"), py::arg("permute_n") = false)
+          py::arg("src"), py::arg("dst"))
       .def("create_memdesc_index",
            [](TritonOpBuilder &self, mlir::Type resultType, mlir::Value src,
               mlir::Value index) -> mlir::Value {
@@ -992,30 +982,19 @@ void init_triton_musa_tle_ir(py::module m) {
 
              return self.create<ttg::MemDescIndexOp>(resultType, src, index);
            })
-      .def("mark_reuse_exclusive",
-           [](TritonOpBuilder &self, mlir::Value value) -> void {
-             if (Operation *def = value.getDefiningOp())
-               def->setAttr("musa_tle.reuse_exclusive",
-                            self.getBuilder().getUnitAttr());
-           })
       .def(
           "create_memdesc_alias",
           [](TritonOpBuilder &self, mlir::Type resultType, mlir::Value src,
-             int64_t offsetBytes, bool reuseExclusive) -> mlir::Value {
+             int64_t offsetBytes) -> mlir::Value {
             if (offsetBytes < 0)
               throw py::value_error(
                   "mthreads TLE memdesc alias requires a non-negative "
                   "offset");
-            mlir::Value view = self.create<tle::MemDescAliasOp>(
+            return self.create<tle::MemDescAliasOp>(
                 resultType, src,
                 self.getBuilder().getI64IntegerAttr(offsetBytes));
-            if (reuseExclusive)
-              view.getDefiningOp()->setAttr("musa_tle.reuse_exclusive",
-                                            self.getBuilder().getUnitAttr());
-            return view;
           },
-          py::arg("resultType"), py::arg("src"), py::arg("offsetBytes"),
-          py::arg("reuseExclusive") = false)
+          py::arg("resultType"), py::arg("src"), py::arg("offsetBytes"))
 #ifdef __FLAGTREE_COMMON_IR__
       .def("create_tile_buffer_from_memdesc",
            [](TritonOpBuilder &self, mlir::Type resultType,

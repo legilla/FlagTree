@@ -2,6 +2,7 @@
 #include "MUSATLE/Transforms/TransformAttrs.h"
 #include "TritonMUSACommon/BarrierUtils.h"
 #include "TritonMUSACommon/MemDescUtils.h"
+#include "TritonMUSACommon/RankRelaxShape.h"
 #include "TritonMUSACommon/TMEUtils.h"
 #include "TritonMUSAGPUTransforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -208,15 +209,10 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
   auto descTy = globalToLocal ? srcDescTy : dstDescTy;
   auto memDescTy = globalToLocal ? dstMemDescTy : srcMemDescTy;
   auto descBlockTy = descTy.getSignlessBlockType();
-  const bool rankRelax = op->hasAttr("musa_tle.tma_rank_relax");
-  if (rankRelax) {
-    if (!triton::musa::hasCompatibleTMERankRelaxShape(memDescTy.getShape(),
-                                                      descBlockTy.getShape()))
-      return op.emitOpError("rank-relaxed memdesc shape must preserve element "
-                            "count and trailing dim of descriptor block shape");
-  } else if (memDescTy.getShape() != descBlockTy.getShape()) {
+  if (memDescTy.getShape() != descBlockTy.getShape() &&
+      !triton::musa::hasCompatibleTMERankRelaxShape(memDescTy.getShape(),
+                                                    descBlockTy.getShape()))
     return op.emitOpError("memdesc shape must match descriptor block shape");
-  }
   if (memDescTy.getElementType() != descBlockTy.getElementType())
     return op.emitOpError("memdesc element type must match descriptor element "
                           "type");
@@ -265,8 +261,6 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
         asyncCopy->setAttr(triton::musa_tle::kMUSATLEPipePayloadCopyAttr,
                            rewriter.getUnitAttr());
       }
-      if (rankRelax)
-        asyncCopy->setAttr("musa_tle.tma_rank_relax", rewriter.getUnitAttr());
       rewriter.eraseOp(op);
       return success();
     }
@@ -291,8 +285,6 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
     auto asyncCopy = triton::musa::createAsyncTMECopyGlobalToLocal(
         rewriter, loc, op.getSrc(), *coord, barIdValue, op.getDst(), pred,
         *config);
-    if (rankRelax)
-      asyncCopy->setAttr("musa_tle.tma_rank_relax", rewriter.getUnitAttr());
     triton::musa::ArriveBarrierNoRetOp::create(rewriter, loc, barIdValue,
                                                alwaysIssue);
     triton::musa::WaitBarrierOp::create(rewriter, loc, barIdValue, phaseInit);
@@ -305,8 +297,6 @@ static LogicalResult lowerTMACopy(ttg::TMACopyOp op, RewriterBase &rewriter) {
 
     auto asyncCopy = triton::musa::createAsyncTMECopyLocalToGlobal(
         rewriter, loc, op.getDst(), *coord, op.getSrc(), pred, *config);
-    if (rankRelax)
-      asyncCopy->setAttr("musa_tle.tma_rank_relax", rewriter.getUnitAttr());
 #ifdef __TLE__
     if (Attribute readerTMEStore =
             op->getAttr(triton::musa::kTLEPipeReaderTMEStoreAttr))

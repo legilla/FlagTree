@@ -137,17 +137,9 @@ def test_shared_kv_runtime_precision(stages, reverse, repeats, dtype, n, k, tran
         assert "llvm.musa.sqmma.bfmma" in llir
         return
     assert "llvm.musa.sqmma.e4m3" in llir
-    descriptor = "@llvm.musa.sqmma.desc.i8"
-    declarations = [line for line in llir.splitlines() if line.startswith("declare") and descriptor in line]
-    calls = [line.strip() for line in llir.splitlines() if " call " in line and descriptor in line]
-    assert len(declarations) == 1
-    assert calls
-    if descriptor + "(ptr addrspace(3)" in declarations[0]:
-        assert all(descriptor + "(ptr addrspace(3)" in call for call in calls)
-    else:
-        assert descriptor + "(i8" in declarations[0]
-        assert all(descriptor + "(i8 " in call for call in calls)
-        assert any("load i8, ptr addrspace(3)" in line for line in llir.splitlines())
+    # Representable PH1 operands use the inline descriptor encoding (no
+    # descriptor-intrinsic call or shared-memory descriptor load).
+    assert "llvm.musa.sqmma.desc.i8" not in llir
 
 
 @triton.jit

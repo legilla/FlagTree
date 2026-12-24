@@ -83,8 +83,6 @@ class LowerR2SCopyPass
           builder, loc, ptrs, src, /*mask=*/Value(), tt::CacheModifier::NONE,
           tt::EvictionPolicy::NORMAL);
       store->setAttr(kR2SCopyTag, UnitAttr::get(ctx));
-      if (op.getPermuteN())
-        store->setAttr("musa_tle.r2s_permute_n", UnitAttr::get(ctx));
       op.erase();
     }
   }

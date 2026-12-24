@@ -29,12 +29,12 @@ def MUSATLE_R2SCopyOp : MUSATLE_Op<"r2s_copy", [MemoryEffects<[MemWrite]>]> {
     Stores `src`, whose values live in registers in a distributed layout, into
     the shared-memory tile `dst` covering the same shape.
 
-    When `permute_n` is true, the PH1 register-to-lane shuffle is skipped and
-    each thread's registers are written directly into columns `8 * lane + reg`
-    (pairing with an identically permuted N-dimension operand B for SQMMA).
+    When `dst` has only SQMMA operand-A consumers, lowering skips the PH1
+    register-to-lane shuffle and writes each thread's registers directly into
+    columns `8 * lane + reg` (pairing with an identically permuted N-dimension
+    operand B for SQMMA).
   }];
-  let arguments = (ins TT_Tensor:$src, TTG_MemDescType:$dst,
-                       DefaultValuedAttr<BoolAttr, "false">:$permute_n);
+  let arguments = (ins TT_Tensor:$src, TTG_MemDescType:$dst);
   let results = (outs);
   let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
   let hasVerifier = 1;
@@ -244,8 +244,7 @@ def MUSATLE_SqmmaOp : MUSATLE_Op<"sqmma", [
     DefaultValuedAttr<TT_InputPrecisionAttr,
                       "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
     DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-    DefaultValuedAttr<BoolAttr, "true">:$isAsync,
-    DefaultValuedAttr<BoolAttr, "false">:$inlineDesc
+    DefaultValuedAttr<BoolAttr, "true">:$isAsync
   );
   let results = (outs TT_FpIntTensor:$d);
   let assemblyFormat = [{

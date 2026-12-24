@@ -105,8 +105,7 @@ def MUSA_SquadDotOp : MUSA_Op<"squad_dot", [
                    DefaultValuedAttr<SQMMA_AccumulationModeAttr,
                                      "::mlir::triton::musa::SQMMAAccumulationMode::hardware">:$accMode,
                    DefaultValuedAttr<I32Attr, "0">:$inputPrecision,
-                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-                   DefaultValuedAttr<BoolAttr, "false">:$inlineDesc);
+                   DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc);
   let results = (outs TT_FpIntTensor:$d);
   let assemblyFormat =
       "$a `,` $b `,` $c (`,` $useC^)? attr-dict `:` type($a) `*` type($b) `->` type($d)";

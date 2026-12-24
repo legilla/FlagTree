@@ -823,9 +823,14 @@ struct AsyncTMECopyGlobalToLocalOpConversion
     Value launchPred = buildTMEIssuePredicate(adaptor.getPred(), loc, rewriter);
 #endif // __TLE__
 #ifdef __TLE__
+    auto loadMemDescTy = dyn_cast<ttg::MemDescType>(op.getResult().getType());
     auto plannedSegments = triton::musa::getTLETMECopySegments(
-        dyn_cast<ttg::MemDescType>(op.getResult().getType()), blockShape,
-        /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax"));
+        loadMemDescTy, blockShape,
+        /*allowFlatten=*/loadMemDescTy &&
+            blockShape.size() != loadMemDescTy.getRank() &&
+            triton::musa::hasCompatibleTMERankRelaxShape(
+                llvm::ArrayRef<int32_t>(blockShape.begin(), blockShape.end()),
+                loadMemDescTy.getShape()));
     if (failed(plannedSegments))
       return op.emitError("unsupported TLE TME load physical shared layout");
 #else
@@ -947,9 +952,14 @@ struct AsyncTMECopyLocalToGlobalOpConversion
 #endif // __TLE__
 
 #ifdef __TLE__
+    auto storeMemDescTy = dyn_cast<ttg::MemDescType>(op.getSrc().getType());
     auto storeSegments = triton::musa::getTLETMECopySegments(
-        dyn_cast<ttg::MemDescType>(op.getSrc().getType()), blockShape,
-        /*allowFlatten=*/op->hasAttr("musa_tle.tma_rank_relax"));
+        storeMemDescTy, blockShape,
+        /*allowFlatten=*/storeMemDescTy &&
+            blockShape.size() != storeMemDescTy.getRank() &&
+            triton::musa::hasCompatibleTMERankRelaxShape(
+                llvm::ArrayRef<int32_t>(blockShape.begin(), blockShape.end()),
+                storeMemDescTy.getShape()));
     if (failed(storeSegments))
       return op.emitError("unsupported TLE TME store physical shared layout");
 #endif // __TLE__

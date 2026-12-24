@@ -348,7 +348,6 @@ def test_contested_pipe_wgmma_runtime():
         grid=(1, ),
         num_warps=4,
         num_stages=1,
-        wgmma_stage_operand=True,
     )
     assert compiled.metadata.shared <= 196608, compiled.metadata.shared
 
@@ -365,7 +364,6 @@ def test_contested_pipe_wgmma_runtime():
         BLOCK_K=block_k,
         num_warps=4,
         num_stages=1,
-        wgmma_stage_operand=True,
     )
     torch.musa.synchronize()
 

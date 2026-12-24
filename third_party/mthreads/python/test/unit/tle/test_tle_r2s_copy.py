@@ -54,11 +54,38 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
     b = tle.gpu.alloc((16, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
     v = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
     out_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    # Kernel-declared paired alias with a distinct physical layout (the
+    # flash_mla permuted V contract), consumed as SQMMA operand B.
+    v_alias = tle.gpu.alloc((64, 64),
+                            dtype=tl.bfloat16,
+                            layout=tl.constexpr(
+                                tle.gpu.swizzled_shared_layout(16, 2, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])),
+                            alias=v,
+                            alias_offset_bytes=0)
     acc = tle.gpu.wgmma(a, b, tl.zeros((64, 64), dtype=tl.float32))
     acc = tle.gpu.wgmma_wait(0, acc)
     out_buf.store(acc.to(tl.bfloat16))
-    # Consume out_buf via SQMMA so LowerSqmma assigns it a PH1 swizzled shared
-    # layout (matching the r2s_copy(..., permute_n=True) contract in flash_mla).
+    # Consume out_buf via multiple A-operand SQMMAs sharing the same paired
+    # distinct-layout alias root (the flash_mla PV pattern), so LowerSqmma can
+    # prove the auto permute_n contract.
+    out0 = tle.gpu.wgmma(out_buf, v_alias, tl.zeros((64, 64), dtype=tl.float32))
+    out0 = tle.gpu.wgmma_wait(0, out0)
+    out1 = tle.gpu.wgmma(out_buf, v_alias, tl.zeros((64, 64), dtype=tl.float32))
+    out1 = tle.gpu.wgmma_wait(0, out1)
+    out = out0 + out1
+    offsets = tl.arange(0, 64)[:, None] * 64 + tl.arange(0, 64)[None, :]
+    tl.store(out_ptr + offsets, out.to(tl.bfloat16))
+
+
+@triton.jit
+def _r2s_copy_sqmma_without_paired_alias_kernel(out_ptr):
+    a = tle.gpu.alloc((64, 16), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    b = tle.gpu.alloc((16, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    v = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    out_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    acc = tle.gpu.wgmma(a, b, tl.zeros((64, 64), dtype=tl.float32))
+    acc = tle.gpu.wgmma_wait(0, acc)
+    out_buf.store(acc.to(tl.bfloat16))
     out = tle.gpu.wgmma(out_buf, v, tl.zeros((64, 64), dtype=tl.float32))
     out = tle.gpu.wgmma_wait(0, out)
     offsets = tl.arange(0, 64)[:, None] * 64 + tl.arange(0, 64)[None, :]
@@ -66,7 +93,7 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
 
 
 @triton.jit
-def _r2s_copy_permute_n_blocked_kernel(out_ptr):
+def _r2s_copy_blocked_kernel(out_ptr):
     buf = tle.gpu.alloc((32, 64), dtype=tl.float32, nv_mma_shared_layout=False)
     v = tl.full((32, 64), 1.0, tl.float32)
     buf.store(v)
@@ -130,22 +157,34 @@ def test_r2s_copy_shape_mismatch_is_rejected():
     assert "must equal the destination tile shape" in message or "shapes must match" in message, message
 
 
-def test_r2s_copy_permute_n_lowers_without_lane_swap():
+def test_r2s_copy_permute_n_is_auto_selected_for_paired_sqmma_view():
     compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"},
-                            options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
+                            options={"num_warps": 4, "auto_r2s_copy": True})
     ttir = compiled.asm["ttir"]
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
-    assert "permute_n = true" in ttir, ttir
     assert "musa_tle.r2s_permute_n" in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in llir, llir
+    assert "musa_tle.r2s_copy" in ttir, ttir
+
+
+def test_r2s_copy_keeps_lane_swap_without_sqmma_consumer():
+    compiled = compile_musa(_r2s_copy_blocked_kernel, signature={"out_ptr": "*fp32"},
+                            options={"num_warps": 4, "auto_r2s_copy": True})
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert "musa_tle.r2s_copy" in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in ttgir, ttgir
+    assert "musa_tle.r2s_copy" not in llir, llir
     assert "musa_tle.r2s_permute_n" not in llir, llir
 
 
-def test_r2s_copy_permute_n_rejects_non_sqmma_layout(capfd):
-    with pytest.raises(
-        (CompilationError, RuntimeError),
-            match="PassManager::run failed|requires SQMMA reg-lane swap layout",
-    ) as excinfo:
-        compile_musa(_r2s_copy_permute_n_blocked_kernel, signature={"out_ptr": "*fp32"},
-                     options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
-    assert "requires SQMMA reg-lane swap layout" in (str(excinfo.value) + capfd.readouterr().err)
+def test_r2s_copy_keeps_lane_swap_for_sqmma_without_paired_alias():
+    compiled = compile_musa(_r2s_copy_sqmma_without_paired_alias_kernel,
+                            signature={"out_ptr": "*bf16"},
+                            options={"num_warps": 4, "auto_r2s_copy": True})
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert "musa_tle.r2s_copy" in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in llir, llir

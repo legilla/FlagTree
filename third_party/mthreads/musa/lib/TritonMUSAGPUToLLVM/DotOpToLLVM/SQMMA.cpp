@@ -130,7 +130,7 @@ buildSqmmaDescriptorIntrinsicSpec(
     Location loc, MemDescType memDescTy, ArrayRef<int64_t> physicalShape,
     ArrayRef<unsigned> order, triton::musa::SQMMAEltType eltType,
     char operandName, const LLVMTypeConverter *typeConverter,
-    ConversionPatternRewriter &rewriter, bool inlineDesc) {
+    ConversionPatternRewriter &rewriter, bool allowInlineDesc) {
   if (physicalShape.size() != 2 || order.size() < 2)
     return failure();
 
@@ -256,13 +256,16 @@ buildSqmmaDescriptorIntrinsicSpec(
     }
   }
   const int32_t sgEnum = static_cast<int32_t>(swizzle->swizzleGranularity);
+  // Auto-enable the inline descriptor whenever the PH1 descriptor encoding is
+  // representable (leading-stride code in [1,6], swizzle granularity in
+  // [0,3]) and no native-bit encoding was selected. Otherwise fall back to the
+  // ordinary descriptor intrinsic / scalar-load contract.
+  const int32_t lsEnum = sqmmaLeadingStrideEnum(groupedLeadingWidthBytes);
+  bool inlineDesc = allowInlineDesc && nativeBits < 0 && lsEnum >= 1 &&
+                    sgEnum >= 0 && sgEnum <= 3;
   int32_t layoutBits = 0;
-  if (inlineDesc) {
-    const int32_t lsEnum = sqmmaLeadingStrideEnum(groupedLeadingWidthBytes);
-    if (lsEnum < 0 || sgEnum < 0 || sgEnum > 3)
-      return failure();
+  if (inlineDesc)
     layoutBits = (lsEnum << 18) | (sgEnum << 21);
-  }
   return SqmmaDescriptorIntrinsicSpec{
       intrinsicName,
       loadType,
@@ -558,14 +561,6 @@ static bool getDotIsAsync(triton::musa::SquadDotOp op) {
   return op.getIsAsync();
 }
 static bool getDotIsAsync(triton::mtgpu::SqmmaOp op) { return op.getIsAsync(); }
-
-static bool getDotInlineDesc(triton::DotOp op) { return false; }
-static bool getDotInlineDesc(triton::musa::SquadDotOp op) {
-  return op.getInlineDesc();
-}
-static bool getDotInlineDesc(triton::mtgpu::SqmmaOp op) {
-  return op.getInlineDesc();
-}
 
 static triton::musa::SQMMAEltType getDotEltTypeA(triton::DotOp op) {
   bool allowTF32 = getDotInputPrecision(op) == InputPrecision::TF32;
@@ -872,16 +867,16 @@ LogicalResult convertSQMMADotImpl(DotLikeOp op, DotLikeAdaptor adaptor,
     return op.emitError(
         "MUSA SQMMA failed to derive matrix view for operand B");
 
-  bool inlineDesc = getDotInlineDesc(op);
+  const bool allowInlineDesc = sqTraits->arch == triton::musa::MusaArch::PH1;
   auto aDescSpec = buildSqmmaDescriptorIntrinsicSpec(
       loc, aMemTy, aMatrixView->physicalShape, aMatrixView->order, eltTypeA,
-      'A', typeConverter, rewriter, inlineDesc);
+      'A', typeConverter, rewriter, allowInlineDesc);
   if (failed(aDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand A");
   auto bDescSpec = buildSqmmaDescriptorIntrinsicSpec(
       loc, bMemTy, bMatrixView->physicalShape, bMatrixView->order, eltTypeB,
-      'B', typeConverter, rewriter, inlineDesc);
+      'B', typeConverter, rewriter, allowInlineDesc);
   if (failed(bDescSpec))
     return op.emitError("MUSA SQMMA failed to derive descriptor contract for "
                         "operand B");

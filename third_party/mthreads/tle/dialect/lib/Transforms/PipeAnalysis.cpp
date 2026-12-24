@@ -505,11 +505,9 @@ static FailureOr<int32_t> getTransactionBytes(ttg::TMACopyOp copy) {
     return failure();
   }
   auto blockTy = descTy.getSignlessBlockType();
-  const bool rankRelax = copy->hasAttr("musa_tle.tma_rank_relax");
-  const bool shapeOk =
-      rankRelax ? musa::hasCompatibleTMERankRelaxShape(blockTy.getShape(),
-                                                       memDescTy.getShape())
-                : (blockTy.getShape() == memDescTy.getShape());
+  const bool shapeOk = blockTy.getShape() == memDescTy.getShape() ||
+                       musa::hasCompatibleTMERankRelaxShape(
+                           blockTy.getShape(), memDescTy.getShape());
   if (!shapeOk || blockTy.getElementType() != memDescTy.getElementType()) {
     copy.emitOpError("pipe TME descriptor block must match the destination "
                      "slot shape and element type");
