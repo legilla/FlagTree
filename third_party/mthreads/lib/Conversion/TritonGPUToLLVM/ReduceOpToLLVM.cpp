@@ -94,6 +94,13 @@ inline Value bstCall(Location loc, ConversionPatternRewriter &rewriter,
   Type fnTy = LLVM::LLVMFunctionType::get(vecTy, {vecTy, vecTy});
   LLVM::LLVMFuncOp fn = ::mlir::triton::gpu::appendOrGetExternFuncOp(
       rewriter, anchor, name, fnTy);
+  // Register-only hardware reduction instructions have no memory effects.
+  // Make the contract explicit so the target-independent LLVM middle end does
+  // not treat them as opaque memory barriers.
+  fn.setMemoryEffectsAttr(LLVM::MemoryEffectsAttr::get(
+      rewriter.getContext(),
+      SmallVector<LLVM::ModRefInfo>(6, LLVM::ModRefInfo::NoModRef)));
+  fn.setNoUnwind(true);
   return LLVM::createLLVMCallOp(rewriter, loc, fn, ValueRange{lhs, rhs})
       .getResult();
 }

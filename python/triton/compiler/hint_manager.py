@@ -92,6 +92,13 @@ class HintManager:
             except ImportError as e:
                 print(f"[FlagTree] Warning: Failed to load Sunrise Hint Handler: {e}", file=sys.stderr)
                 return BaseHintHandler()
+        elif backend == 'mthreads':
+            try:
+                module = importlib.import_module("triton.backends.mthreads.mthreads_hint_handler")
+                return module.MthreadsHintHandler()
+            except ImportError as e:
+                print(f"[FlagTree] Warning: Failed to load MThreads Hint Handler: {e}", file=sys.stderr)
+                return BaseHintHandler()
         else:
             return BaseHintHandler()
 

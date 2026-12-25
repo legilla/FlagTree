@@ -1745,8 +1745,12 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
     generator = CodeGenerator(context, prototype, gscope=fn.get_capture_scope(), function_name=fn.repr(proxy),
                               jit_fn=fn, is_kernel=True, file_name=file_name, begin_line=begin_line, options=options,
                               codegen_fns=codegen_fns, module_map=module_map, module=module, is_gluon=fn.is_gluon())
-    generator.visit(fn.parse())
+    tree = fn.parse()
+    generator.flagtree_line_hints = getattr(tree.body[0], "line_flagtree_hints", {}) or {}
+    generator.visit(tree)
     module = generator.module
+    from triton.compiler.hint_manager import hint_trigger
+    hint_trigger("apply_module_hints", module, generator.flagtree_line_hints, context)
     module.uses_tme = generator.uses_tme
     # module takes ownership of the context
     module.context = context

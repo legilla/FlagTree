@@ -1390,7 +1390,8 @@ class MUSABackend(BaseBackend):
                      ir.builder(src.context).get_int32_attr(int(options.sqmma_descriptor_abi == "native_mp31_sg16")))
         src.set_attr("musa.sqmma_native_shared",
                      ir.builder(src.context).get_int32_attr(int(options.sqmma_descriptor_abi == "native_mp31_shared")))
-        src.set_attr("musa.exp2_vector_width", ir.builder(src.context).get_int32_attr(options.exp2_vector_width))
+        if options.exp2_vector_width != 1 or src.get_int_attr("musa.exp2_vector_width") is None:
+            src.set_attr("musa.exp2_vector_width", ir.builder(src.context).get_int32_attr(options.exp2_vector_width))
         src.set_attr("musa.exp2_native", ir.builder(src.context).get_int32_attr(int(options.exp2_native)))
         src.set_attr("musa.fp8_downcast_burst4",
                      ir.builder(src.context).get_int32_attr(int(options.fp8_downcast_burst4)))

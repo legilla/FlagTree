@@ -548,6 +548,10 @@ class JITCallable:
             self.hash += str([(name, val)
                               for (name, _), (val, _) in self.used_global_vals.items()
                               if isinstance(val, constexpr)])
+            from triton.compiler.hint_manager import hint_trigger
+            line_flagtree_hints = hint_trigger("maps_line_numbers_to_comment_hints", self)
+            if line_flagtree_hints:
+                self.hash += str(sorted(line_flagtree_hints.items()))
             self.hash = hashlib.sha256(self.hash.encode("utf-8")).hexdigest()
         return self.hash
 
@@ -558,10 +562,13 @@ class JITCallable:
     # the user might want to monkey-patch self.src dynamically.
     # Our unit tests do this, for example.
     def parse(self):
+        from triton.compiler.hint_manager import hint_trigger
+        line_flagtree_hints = hint_trigger("maps_line_numbers_to_comment_hints", self) or {}
         tree = ast.parse(self._src)
         assert isinstance(tree, ast.Module)
         assert len(tree.body) == 1
         assert isinstance(tree.body[0], ast.FunctionDef)
+        hint_trigger("attach_line_number_to_comment_mapping", tree, line_flagtree_hints)
         return tree
 
     @property
