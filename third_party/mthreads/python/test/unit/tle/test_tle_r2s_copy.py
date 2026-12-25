@@ -56,12 +56,10 @@ def _r2s_copy_permute_n_sqmma_kernel(out_ptr):
     out_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
     # Kernel-declared paired alias with a distinct physical layout (the
     # flash_mla permuted V contract), consumed as SQMMA operand B.
-    v_alias = tle.gpu.alloc((64, 64),
-                            dtype=tl.bfloat16,
-                            layout=tl.constexpr(
-                                tle.gpu.swizzled_shared_layout(16, 2, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])),
-                            alias=v,
-                            alias_offset_bytes=0)
+    v_alias = tle.gpu.alloc(
+        (64, 64), dtype=tl.bfloat16,
+        layout=tl.constexpr(tle.gpu.swizzled_shared_layout(16, 2, 8, [1, 0], [1, 1], [1, 1], [1, 1],
+                                                           [1, 0])), alias=v, alias_offset_bytes=0)
     acc = tle.gpu.wgmma(a, b, tl.zeros((64, 64), dtype=tl.float32))
     acc = tle.gpu.wgmma_wait(0, acc)
     out_buf.store(acc.to(tl.bfloat16))
@@ -84,11 +82,7 @@ def _r2s_copy_aliased_b_sqmma_kernel(p_ptr, b_ptr, out_ptr):
     # B is a differently shaped alias view into a larger shared root. Its
     # distinct type must never be used to infer an N-permuting P store.
     b_root = tle.gpu.alloc((128, 64), dtype=tl.bfloat16, layout=layout)
-    b = tle.gpu.alloc((64, 64),
-                      dtype=tl.bfloat16,
-                      layout=layout,
-                      alias=b_root,
-                      alias_offset_bytes=0)
+    b = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, layout=layout, alias=b_root, alias_offset_bytes=0)
     rows = tl.arange(0, 64)[:, None]
     cols = tl.arange(0, 64)[None, :]
     pv = tl.load(p_ptr + rows * 64 + cols)
@@ -150,8 +144,7 @@ def test_r2s_copy_slot_view_roundtrip():
 
 def test_r2s_copy_expands_before_tritongpu():
     compiled = compile_musa(_r2s_copy_full_kernel, signature={"out_ptr": "*fp32"},
-                            constexprs={"BLOCK_M": 32, "BLOCK_N": 64},
-                            options={"num_warps": 4, "auto_r2s_copy": True})
+                            constexprs={"BLOCK_M": 32, "BLOCK_N": 64}, options={"num_warps": 4, "auto_r2s_copy": True})
     ttir = compiled.asm["ttir"]
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
@@ -220,11 +213,87 @@ def test_r2s_copy_keeps_lane_swap_without_sqmma_consumer():
 
 
 def test_r2s_copy_keeps_lane_swap_for_sqmma_without_paired_alias():
-    compiled = compile_musa(_r2s_copy_sqmma_without_paired_alias_kernel,
-                            signature={"out_ptr": "*bf16"},
+    compiled = compile_musa(_r2s_copy_sqmma_without_paired_alias_kernel, signature={"out_ptr": "*bf16"},
                             options={"num_warps": 4, "auto_r2s_copy": True})
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
     assert "musa_tle.r2s_copy" in ttgir, ttgir
     assert "musa_tle.r2s_permute_n" not in ttgir, ttgir
     assert "musa_tle.r2s_permute_n" not in llir, llir
+
+
+@triton.jit
+def _r2s_copy_permute_n_numeric_kernel(q_ptr, k_ptr, b_ptr, out_ptr):
+    q = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    k = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    v = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    p_buf = tle.gpu.alloc((64, 64), dtype=tl.bfloat16, nv_mma_shared_layout=True)
+    v_alias = tle.gpu.alloc(
+        (64, 64), dtype=tl.bfloat16,
+        layout=tl.constexpr(tle.gpu.swizzled_shared_layout(16, 2, 8, [1, 0], [1, 1], [1, 1], [1, 1],
+                                                           [1, 0])), alias=v, alias_offset_bytes=0)
+    rows = tl.arange(0, 64)[:, None]
+    cols = tl.arange(0, 64)[None, :]
+    tl.store(tle.gpu.local_ptr(q), tl.load(q_ptr + rows * 64 + cols))
+    tl.store(tle.gpu.local_ptr(k), tl.load(k_ptr + rows * 64 + cols))
+    tl.store(tle.gpu.local_ptr(v_alias), tl.load(b_ptr + rows * 64 + cols))
+    # Produce P from wgmma so its register layout is the SQMMA reg-lane swap layout.
+    p = tle.gpu.wgmma(q, k, tl.zeros((64, 64), dtype=tl.float32))
+    p = tle.gpu.wgmma_wait(0, p)
+    p_buf.store(p.to(tl.bfloat16))
+    out = tle.gpu.wgmma(p_buf, v_alias, tl.zeros((64, 64), dtype=tl.float32))
+    out = tle.gpu.wgmma_wait(0, out)
+    tl.store(out_ptr + rows * 64 + cols, out)
+
+
+def test_r2s_copy_permute_n_opt_in_emits_attr_and_lowers():
+    compiled = compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"},
+                            options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert "musa_tle.r2s_permute_n" in ttgir, ttgir
+    assert "musa_tle.r2s_permute_n" not in llir, llir
+
+
+def test_r2s_copy_permute_n_requires_auto_r2s_copy():
+    with pytest.raises(ValueError, match="r2s_permute_n=True requires auto_r2s_copy=True"):
+        compile_musa(_r2s_copy_permute_n_sqmma_kernel, signature={"out_ptr": "*bf16"},
+                     options={"num_warps": 4, "r2s_permute_n": True})
+
+
+def test_r2s_copy_permute_n_rejects_aliased_b_shape_mismatch():
+    torch.manual_seed(7)
+    device = torch.device("musa")
+    p = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    b = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    out = torch.empty((64, 64), dtype=torch.float32, device=device)
+    compiled = _r2s_copy_aliased_b_sqmma_kernel[(1, )](p, b, out, num_warps=4, auto_r2s_copy=True, r2s_permute_n=True)
+    torch.musa.synchronize()
+    assert "musa_tle.r2s_permute_n" not in compiled.asm["ttgir"]
+    expected = p.cpu().float() @ b.cpu().float()
+    torch.testing.assert_close(out.cpu(), expected, rtol=5e-2, atol=1e-1)
+
+
+def test_r2s_copy_permute_n_ignored_without_paired_alias():
+    compiled = compile_musa(_r2s_copy_sqmma_without_paired_alias_kernel, signature={"out_ptr": "*bf16"},
+                            options={"num_warps": 4, "auto_r2s_copy": True, "r2s_permute_n": True})
+    assert "musa_tle.r2s_permute_n" not in compiled.asm["ttgir"]
+    assert "musa_tle.r2s_permute_n" not in compiled.asm["llir"]
+
+
+def test_r2s_copy_permute_n_sqmma_matches_permuted_reference():
+    torch.manual_seed(11)
+    device = torch.device("musa")
+    q = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    k = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    b = (torch.randn((64, 64), dtype=torch.float32, device=device) * 0.25).to(torch.bfloat16)
+    # Pre-permute B's K-rows exactly as flash_mla's vd_perm does: (8, 8, 64).transpose(0, 1).
+    b_perm = b.view(8, 8, 64).transpose(0, 1).contiguous().view(64, 64)
+    out = torch.empty((64, 64), dtype=torch.float32, device=device)
+    compiled = _r2s_copy_permute_n_numeric_kernel[(1, )](q, k, b_perm, out, num_warps=4, auto_r2s_copy=True,
+                                                         r2s_permute_n=True)
+    torch.musa.synchronize()
+    assert "musa_tle.r2s_permute_n" in compiled.asm["ttgir"]
+    p = (q.cpu().float() @ k.cpu().float()).to(torch.bfloat16).float()
+    expected = p @ b.cpu().float()
+    torch.testing.assert_close(out.cpu(), expected, rtol=5e-2, atol=1e-1)

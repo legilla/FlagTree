@@ -1300,6 +1300,111 @@ static bool hasMemoryWriteEffect(Operation *op) {
   return false;
 }
 
+// Resolve a memdesc view chain back to its root allocation while recording
+// whether any alias view on the way shares the exact logical shape/dtype/space
+// of its source while carrying a physically distinct shared layout (the paired
+// view contract flash_mla uses for pre-permuted V tiles).
+static ttg::LocalAllocOp
+findRootAllocWithDistinctAlias(Value value, bool &hasAliasView,
+                               bool &hasDistinctAlias) {
+  llvm::SmallPtrSet<void *, 16> visited;
+  while (value && visited.insert(value.getAsOpaquePointer()).second) {
+    if (auto alloc = value.getDefiningOp<ttg::LocalAllocOp>())
+      return alloc;
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+      auto partitions = dyn_cast_or_null<ttg::WarpSpecializePartitionsOp>(
+          argument.getOwner()->getParentOp());
+      if (!partitions ||
+          argument.getArgNumber() >= partitions.getExplicitCaptures().size())
+        break;
+      value = partitions.getExplicitCaptures()[argument.getArgNumber()];
+      continue;
+    }
+    Operation *def = value.getDefiningOp();
+    if (!def)
+      break;
+    if (auto alias = dyn_cast<tle::MemDescAliasOp>(def)) {
+      hasAliasView = true;
+      auto srcTy = dyn_cast<ttg::MemDescType>(alias.getSrc().getType());
+      auto dstTy = dyn_cast<ttg::MemDescType>(alias.getType());
+      if (srcTy && dstTy && srcTy.getShape() == dstTy.getShape() &&
+          srcTy.getElementType() == dstTy.getElementType() &&
+          srcTy.getMemorySpace() == dstTy.getMemorySpace() &&
+          (!srcTy.getEncoding() ||
+           !triton::musa::areMemDescTypesLayoutEquivalent(srcTy, dstTy)))
+        hasDistinctAlias = true;
+      value = alias.getSrc();
+      continue;
+    }
+    if (auto index = dyn_cast<ttg::MemDescIndexOp>(def))
+      value = index.getSrc();
+    else if (auto subslice = dyn_cast<ttg::MemDescSubsliceOp>(def))
+      value = subslice.getSrc();
+    else if (auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(def))
+      value = reinterpret.getSrc();
+    else if (auto reshape = dyn_cast<ttg::MemDescReshapeOp>(def))
+      value = reshape.getSrc();
+    else if (auto trans = dyn_cast<ttg::MemDescTransOp>(def))
+      value = trans.getSrc();
+    else
+      break;
+  }
+  return {};
+}
+
+// Opt-in register-lane permutation for r2s_copy stores.
+//
+// Only runs when the module carries the explicit
+// `musa_tle.enable_r2s_permute_n` opt-in (MUSAOptions.r2s_permute_n=True), so
+// ordinary kernels are untouched. Even when opted in, every consumer of the
+// stored tile must be an operand-A SQMMA whose operand B comes from a root
+// through a same-shape, same-dtype, physically distinct-layout
+// tle.memdesc_alias (supporting multi-buffer rings such as flash_mla's
+// k_buf0/k_buf1).
+static void markAutoR2SPermuteN(ModuleOp module) {
+  auto gate =
+      module->getAttrOfType<IntegerAttr>("musa_tle.enable_r2s_permute_n");
+  if (!gate || gate.getInt() == 0)
+    return;
+  module.walk([&](ttg::LocalStoreOp store) {
+    if (!store->hasAttr("musa_tle.r2s_copy") ||
+        store->hasAttr("musa_tle.r2s_permute_n"))
+      return;
+    Value dst = store.getDst();
+    auto dstTy = dyn_cast<ttg::MemDescType>(dst.getType());
+    if (!dstTy || !dstTy.getEncoding())
+      return;
+    SmallVector<musa_tle::SqmmaOp> consumers;
+    for (Operation *user : dst.getUsers()) {
+      if (user == store.getOperation())
+        continue;
+      // LowerR2SCopy leaves behind a dead local_pointers view for the store.
+      if (isa<musa_tle::LocalPointersOp>(user) && user->use_empty())
+        continue;
+      auto dot = dyn_cast<musa_tle::SqmmaOp>(user);
+      if (!dot || dot.getA() != dst)
+        return;
+      consumers.push_back(dot);
+    }
+    if (consumers.empty())
+      return;
+    llvm::SmallPtrSet<void *, 4> pairedRoots;
+    for (musa_tle::SqmmaOp dot : consumers) {
+      bool hasAliasView = false;
+      bool hasDistinctAlias = false;
+      ttg::LocalAllocOp root = findRootAllocWithDistinctAlias(
+          dot.getB(), hasAliasView, hasDistinctAlias);
+      if (!root || !hasDistinctAlias)
+        return;
+      pairedRoots.insert(root.getOperation());
+    }
+    if (pairedRoots.empty())
+      return;
+    store->setAttr("musa_tle.r2s_permute_n",
+                   UnitAttr::get(module.getContext()));
+  });
+}
+
 // Kernel-wide automatic marking for flash_mla-style time-multiplexed shared
 // unions.
 // Only roots that (a) have an alias view, (b) have no write (local_store or any
@@ -1338,6 +1443,13 @@ static void markAutoReuseExclusiveRoots(ModuleOp module,
             hasAliasView = true;
           return;
         }
+        // Container ops recursively report nested writes and capture roots as
+        // operands; walk inspects leaf ops directly. Pipe sync ops and TMA
+        // DMA fills do not conflict with reuse_exclusive layout preservation.
+        if (candidate->getNumRegions() > 0 ||
+            candidate->getName().getStringRef().starts_with("musa_tle.pipe.") ||
+            isa<ttg::TMACopyOp, musa::AsyncTMECopyGlobalToLocalOp>(candidate))
+          return;
         if (hasWrite || !hasMemoryWriteEffect(candidate))
           return;
         bool touchesRoot = false;
@@ -1398,6 +1510,7 @@ struct TritonMUSAGPUTLELowerSqmmaPass
     if (!dots.empty())
       module->setAttr(kEnableEncodingRematerializationAttr,
                       UnitAttr::get(module.getContext()));
+    markAutoR2SPermuteN(module);
     markAutoReuseExclusiveRoots(module, dots);
 
     // Preserve upstream's implicit completion at branch and direct-loop
